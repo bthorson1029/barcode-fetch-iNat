@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field in place of `--locus`. `--field-name` is required for a custom field, and `--field-id`
   requires it.
 - `--output` can only be used when fetching a single locus.
+- Python 3.10 or newer is now required. Python 3.9 is end-of-life and no longer available on
+  CI runners.
 
 ### Fixed
 

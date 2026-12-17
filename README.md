@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/bthorson1029/barcode-fetch-iNat/actions/workflows/ci.yml/badge.svg)](https://github.com/bthorson1029/barcode-fetch-iNat/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.7+](https://img.shields.io/badge/python-3.7%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 
 Fetch **DNA barcode** sequences (ITS, LSU, TEF1, RPB1, RPB2, COI, rbcL, and more) from
 [iNaturalist](https://www.inaturalist.org) observations and write them to FASTA files.
@@ -24,7 +24,7 @@ and `--locus` fetches any of the others.
 
 ## Requirements
 
-- Python 3.7 or newer
+- Python 3.10 or newer
 - [`requests`](https://pypi.org/project/requests/)
 
 ## Installation

@@ -36,7 +36,7 @@ import argparse
 import os
 import re
 import time
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import requests
 
@@ -52,7 +52,7 @@ OUTPUT_DIR    = "iNat-barcodes"
 
 class Locus(NamedTuple):
     label:      str            # short name used on the command line and in filenames
-    field_id:   Optional[int]  # iNaturalist observation field ID
+    field_id:   int | None     # iNaturalist observation field ID
     field_name: str            # exact iNaturalist observation field name
     note:       str = ""
 
@@ -180,7 +180,7 @@ def print_loci() -> None:
 def fetch_page(
     taxon_id: int,
     field_name: str,
-    id_above: Optional[int] = None,
+    id_above: int | None = None,
     page: int = 1,
 ) -> dict:
     """
@@ -245,7 +245,7 @@ def fetch_observations(taxon_id: int, field_name: str) -> list[dict]:
     return all_observations
 
 
-def fetch_taxon_name(taxon_id: int) -> Optional[str]:
+def fetch_taxon_name(taxon_id: int) -> str | None:
     """
     Return the scientific name (binomial) for a taxon ID, or None if it
     cannot be resolved.
@@ -265,7 +265,7 @@ def fetch_taxon_name(taxon_id: int) -> Optional[str]:
 # Sequence helpers
 # ---------------------------------------------------------------------------
 
-def extract_barcode(observation: dict, field_id: Optional[int], field_name: str) -> Optional[str]:
+def extract_barcode(observation: dict, field_id: int | None, field_name: str) -> str | None:
     """
     Return the barcode sequence from an observation's ofvs list,
     or None if the field is absent or empty.
