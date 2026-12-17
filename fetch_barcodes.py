@@ -36,7 +36,7 @@ import argparse
 import os
 import re
 import time
-from typing import List, NamedTuple, Optional
+from typing import NamedTuple, Optional
 
 import requests
 
@@ -143,7 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def resolve_loci(args: argparse.Namespace, parser: argparse.ArgumentParser) -> List[Locus]:
+def resolve_loci(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[Locus]:
     """Turn the parsed arguments into the list of loci to fetch."""
     if args.field_id is not None and not args.field_name:
         parser.error("--field-id requires --field-name (the exact iNaturalist field name).")
@@ -212,7 +212,7 @@ def fetch_page(
     return resp.json()
 
 
-def fetch_observations(taxon_id: int, field_name: str) -> List[dict]:
+def fetch_observations(taxon_id: int, field_name: str) -> list[dict]:
     """Fetch every observation of the taxon that has the named field set."""
     print("Fetching page 1 ...", end=" ", flush=True)
     data = fetch_page(taxon_id, field_name, page=1)
