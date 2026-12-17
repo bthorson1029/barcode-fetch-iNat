@@ -7,11 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--locus` fetches loci other than ITS: `LSU`, `SSU` (18S), `TEF1`, `RPB1`, `RPB2`, `COI`,
+  and `rbcL`, each mapped to its most widely used iNaturalist observation field. Several loci
+  can be fetched in one run, and each is written to its own FASTA file.
+- `--list-loci` prints the built-in loci and their iNaturalist fields.
+
 ### Changed
 
-- Default output filename is now `<binomial>_<taxon_id>.fasta` (was
-  `barcodes_<taxon_id>_<binomial>.fasta`), so files sort by taxon name. When the taxon name
-  cannot be resolved the file is named `taxon_<taxon_id>.fasta`.
+- Project renamed from `ITS-fetch-iNat` to `barcode-fetch-iNat`, since it now fetches more
+  than ITS.
+- Default output filename is now `<binomial>_<taxon_id>_<locus>.fasta` (was
+  `barcodes_<taxon_id>_<binomial>.fasta`), so files sort by taxon name and loci don't
+  overwrite each other. When the taxon name cannot be resolved the file is named
+  `taxon_<taxon_id>_<locus>.fasta`.
+- `--field-name` and `--field-id` no longer default to the ITS field. They now select a custom
+  field in place of `--locus`. `--field-name` is required for a custom field, and `--field-id`
+  requires it.
+- `--output` can only be used when fetching a single locus.
+
+### Fixed
+
+- Field-name matching is now exact (case-insensitive) instead of a substring match. Before,
+  "DNA Barcode ITS" could pick up the value of "DNA Barcode ITS #2" or
+  "Sequence Variant A (DNA Barcode ITS)" on the same observation.
 
 ## [0.1.0] - 2026-08-04
 
@@ -31,5 +51,5 @@ Initial public release.
 - `--taxon-id`, `--output`, `--field-id`, and `--field-name` options.
 - Project documentation, MIT license, contribution guide, and GitHub Actions CI.
 
-[Unreleased]: https://github.com/bthorson1029/ITS-fetch-iNat/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/bthorson1029/ITS-fetch-iNat/releases/tag/v0.1.0
+[Unreleased]: https://github.com/bthorson1029/barcode-fetch-iNat/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/bthorson1029/barcode-fetch-iNat/releases/tag/v0.1.0

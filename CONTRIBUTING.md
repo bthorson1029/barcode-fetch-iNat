@@ -1,4 +1,4 @@
-# Contributing to ITS-fetch-iNat
+# Contributing to barcode-fetch-iNat
 
 Thanks for your interest. This is a small, single-file tool, so contributing is
 straightforward.
@@ -6,8 +6,8 @@ straightforward.
 ## Getting set up
 
 ```bash
-git clone https://github.com/bthorson1029/ITS-fetch-iNat.git
-cd ITS-fetch-iNat
+git clone https://github.com/bthorson1029/barcode-fetch-iNat.git
+cd barcode-fetch-iNat
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
@@ -59,7 +59,7 @@ example rather than pasting real records.
 
 ## Scope
 
-This tool does one thing: pull ITS barcode sequences out of iNaturalist observations and write
+This tool does one thing: pull DNA barcode sequences out of iNaturalist observations and write
 FASTA. Changes that keep it small, dependency-light, and polite to the public API are the
 easiest to merge. If you have an idea that would meaningfully expand the scope, open an issue
 to discuss it before writing code.

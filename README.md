@@ -1,15 +1,15 @@
-# ITS-fetch-iNat
+# barcode-fetch-iNat
 
-[![CI](https://github.com/bthorson1029/ITS-fetch-iNat/actions/workflows/ci.yml/badge.svg)](https://github.com/bthorson1029/ITS-fetch-iNat/actions/workflows/ci.yml)
+[![CI](https://github.com/bthorson1029/barcode-fetch-iNat/actions/workflows/ci.yml/badge.svg)](https://github.com/bthorson1029/barcode-fetch-iNat/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7%2B-blue.svg)](https://www.python.org/downloads/)
 
-Fetch **DNA Barcode ITS** sequences from [iNaturalist](https://www.inaturalist.org)
-observations and write them to a FASTA file.
+Fetch **DNA barcode** sequences (ITS, LSU, TEF1, RPB1, RPB2, COI, rbcL, and more) from
+[iNaturalist](https://www.inaturalist.org) observations and write them to FASTA files.
 
-Given a taxon ID, the script finds every iNaturalist observation of that taxon that has the
-"DNA Barcode ITS" observation field filled in, cleans each sequence, and writes the whole set
-to a single FASTA file ready for alignment, BLAST, or phylogenetic work.
+Given a taxon ID, the script finds every iNaturalist observation of that taxon that has a
+barcode observation field filled in, cleans each sequence, and writes one FASTA file per locus,
+ready for alignment, BLAST, or phylogenetic work.
 
 ## What is ITS?
 
@@ -17,6 +17,10 @@ The **internal transcribed spacer** (ITS) is the standard DNA barcode region for
 growing number of iNaturalist observers sequence their collections and record the result in
 the community "DNA Barcode ITS" observation field (field ID `2330`). That data is public, but
 there is no built-in way to export it in bulk — this tool does that.
+
+Many observers also record secondary loci in their own observation fields: LSU, TEF1, RPB1 and
+RPB2 for multi-locus fungal phylogenies, COI for animals, rbcL for plants. ITS is the default,
+and `--locus` fetches any of the others.
 
 ## Requirements
 
@@ -26,8 +30,8 @@ there is no built-in way to export it in bulk — this tool does that.
 ## Installation
 
 ```bash
-git clone https://github.com/bthorson1029/ITS-fetch-iNat.git
-cd ITS-fetch-iNat
+git clone https://github.com/bthorson1029/barcode-fetch-iNat.git
+cd barcode-fetch-iNat
 pip install -r requirements.txt
 ```
 
@@ -48,25 +52,59 @@ Find the numeric taxon ID in the iNaturalist taxon page URL — for
 python fetch_barcodes.py --taxon-id 1678285
 ```
 
+Fetch a different locus, or several at once (one FASTA file each):
+
+```bash
+python fetch_barcodes.py --taxon-id 1678285 --locus LSU
+```
+
+```bash
+python fetch_barcodes.py --taxon-id 1678285 --locus ITS LSU TEF1 RPB2
+```
+
 ```bash
 python fetch_barcodes.py --taxon-id 1678285 --output pallidorubescens.fasta
 ```
 
-```bash
-python fetch_barcodes.py --taxon-id 47219 --field-id 9999
-```
-
 Because a taxon ID matches everything beneath it, pointing the tool at a genus (or higher)
 pulls barcodes for the whole clade in one pass.
+
+### Loci
+
+| Locus | iNaturalist field | Field ID | Notes |
+| --- | --- | --- | --- |
+| `ITS` (default) | DNA Barcode ITS | [`2330`](https://www.inaturalist.org/observation_fields/2330) | Fungal barcode |
+| `LSU` | DNA Barcode LSU | [`14524`](https://www.inaturalist.org/observation_fields/14524) | Nuclear large subunit rRNA (28S) |
+| `SSU` | DNA Barcode 18S | [`14900`](https://www.inaturalist.org/observation_fields/14900) | Nuclear small subunit rRNA (18S) |
+| `TEF1` | DNA Barcode TEF1 | [`14901`](https://www.inaturalist.org/observation_fields/14901) | Translation elongation factor 1-alpha |
+| `RPB1` | DNA Barcode RPB1 | [`16101`](https://www.inaturalist.org/observation_fields/16101) | RNA polymerase II largest subunit |
+| `RPB2` | DNA Barcode RPB2 | [`14019`](https://www.inaturalist.org/observation_fields/14019) | RNA polymerase II second-largest subunit |
+| `COI` | DNA Barcode COI | [`824`](https://www.inaturalist.org/observation_fields/824) | Animal barcode |
+| `rbcL` | DNA Barcode Sequence (RBCL) | [`19269`](https://www.inaturalist.org/observation_fields/19269) | Plant barcode |
+
+Locus names are case-insensitive. Run `python fetch_barcodes.py --list-loci` to print this
+table.
+
+For each locus, iNaturalist has several fields made by different users. The tool uses the
+most widely used one. To fetch any other field, give its exact name with `--field-name`, and
+optionally its ID with `--field-id`. You can
+[browse barcode fields](https://www.inaturalist.org/observation_fields?q=DNA+Barcode) on
+iNaturalist.
+
+```bash
+python fetch_barcodes.py --taxon-id 1678285 --field-name "DNA Barcode ITS #2" --field-id 15771
+```
 
 ### Options
 
 | Flag | Required | Default | Description |
 | --- | --- | --- | --- |
 | `--taxon-id` | **yes** | — | iNaturalist numeric taxon ID, from the taxon page URL. |
-| `--output` | no | `<binomial>_<taxon_id>.fasta` | Output FASTA filename. Only the filename is used; see the note below. |
-| `--field-id` | no | `2330` | iNaturalist observation field ID for the barcode. |
-| `--field-name` | no | `"DNA Barcode ITS"` | Observation field name, used as a fallback match and as the server-side filter. |
+| `--locus` | no | `ITS` | One or more built-in loci (see above). |
+| `--output` | no | `<binomial>_<taxon_id>_<locus>.fasta` | Output FASTA filename, single locus only. Only the filename is used; see the note below. |
+| `--field-name` | no | — | Exact name of any other iNaturalist observation field to fetch instead of `--locus`. |
+| `--field-id` | no | — | Numeric ID of the `--field-name` field, for exact matching. |
+| `--list-loci` | no | — | Print the built-in loci and exit. |
 
 ### Notes on behavior
 
@@ -81,7 +119,9 @@ pulls barcodes for the whole clade in one pass.
 
 ## Output
 
-Records are written to `iNat-barcodes/<filename>`, one header line followed by one sequence
+Each locus is written to its own file, `iNat-barcodes/<binomial>_<taxon_id>_<locus>.fasta`
+(for example `Amanita_pallidorubescens_1678285_LSU.fasta`). A custom `--field-name` uses the
+field name as the locus part of the filename. Within a file, records are written one header line followed by one sequence
 line, with a blank line between records. Headers are built as
 `>iNat<observation_id>_<binomial>_<place>`, with all whitespace collapsed to underscores:
 

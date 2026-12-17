@@ -40,4 +40,6 @@ jobs:
 
       # Exercises argparse and every import without touching the network.
       - name: Smoke test
-        run: python fetch_barcodes.py --help
+        run: |
+          python fetch_barcodes.py --help
+          python fetch_barcodes.py --list-loci
