@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `rbcL`, each mapped to its most widely used iNaturalist observation field. Several loci
   can be fetched in one run, and each is written to its own FASTA file.
 - `--list-loci` prints the built-in loci and their iNaturalist fields.
+- GenBank as a second source. Each locus is also fetched from NCBI GenBank for the matching NCBI
+  taxon and combined with the iNaturalist sequences in the same FASTA file. GenBank sequences are
+  trimmed to the annotated locus region. GenBank records that cite an iNaturalist observation
+  already in the file are dropped, and their accession is added to that observation's header.
+- `--source` selects `inat`, `genbank`, or both (the default).
+- `--ncbi-taxid`, `--genbank-max`, `--ncbi-api-key`, and `--ncbi-email` options for GenBank.
+- Retries with backoff when iNaturalist or NCBI rate-limits a request or returns a server error.
+- Offline unit tests in `tests/`, run in CI.
 
 ### Changed
 

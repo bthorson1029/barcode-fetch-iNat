@@ -2,31 +2,27 @@
 """
 fetch_barcodes.py
 
-Searches iNaturalist for all observations of a given taxon that have a DNA
-barcode observation field filled (ITS by default, or any other locus), then
-writes each barcode sequence to a FASTA file -- one file per locus.
+Fetches DNA barcode sequences for a taxon from iNaturalist and NCBI GenBank
+and writes them, combined, to one FASTA file per locus (ITS by default).
+
+- iNaturalist: every observation of the taxon with the locus's barcode
+  observation field filled in.
+- GenBank: every nucleotide record for the matching NCBI taxon that is
+  annotated with the locus. Only the annotated locus region is kept, so a
+  record that also covers neighbouring genes is trimmed to the locus.
+
+A GenBank record that cites an iNaturalist observation already in the output
+is treated as a duplicate: the iNaturalist record is kept and the GenBank
+accession is added to its header.
 
 Usage:
     python fetch_barcodes.py --taxon-id 1678285
-    python fetch_barcodes.py --taxon-id 1678285 --locus LSU
     python fetch_barcodes.py --taxon-id 1678285 --locus ITS LSU TEF1 RPB2
+    python fetch_barcodes.py --taxon-id 1678285 --source inat
     python fetch_barcodes.py --taxon-id 1678285 --field-name "DNA Barcode ITS #2"
     python fetch_barcodes.py --list-loci
 
-Arguments:
-    --taxon-id    (required) iNaturalist numeric taxon ID.
-                  Find it in the taxon URL: inaturalist.org/taxa/<ID>
-    --locus       (optional) One or more built-in loci to fetch (see
-                  --list-loci). Defaults to ITS.
-    --output      (optional) Output FASTA filename, only when fetching a single
-                  locus. Only the filename is used; the file is always written
-                  inside the iNat-barcodes/ folder.
-                  Defaults to: <binomial>_<taxon_id>_<locus>.fasta
-    --field-name  (optional) Fetch a custom iNaturalist observation field by its
-                  exact name instead of a built-in locus.
-    --field-id    (optional) Numeric ID of the custom field, used together with
-                  --field-name for exact matching.
-    --list-loci   Print the built-in loci and their iNaturalist fields, then exit.
+Run with --help for every option.
 
 Dependencies:
     pip install requests
@@ -36,6 +32,8 @@ import argparse
 import os
 import re
 import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import requests
@@ -46,8 +44,16 @@ import requests
 
 BASE_URL      = "https://api.inaturalist.org/v1"
 PER_PAGE      = 200    # max allowed by iNat v1 API
-REQUEST_DELAY = 1.0    # seconds between API requests
+REQUEST_DELAY = 1.0    # seconds between iNaturalist requests
 OUTPUT_DIR    = "iNat-barcodes"
+
+NCBI_URL            = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+NCBI_TOOL           = "barcode-fetch-iNat"
+NCBI_BATCH          = 200      # GenBank records per efetch request
+NCBI_MAX_RECORD_LEN = 10000    # skip longer records (genomes, contigs)
+DEFAULT_GENBANK_MAX = 5000     # default cap on GenBank records per locus
+
+SOURCES = ("inat", "genbank")
 
 
 class Locus(NamedTuple):
@@ -55,21 +61,110 @@ class Locus(NamedTuple):
     field_id:   int | None     # iNaturalist observation field ID
     field_name: str            # exact iNaturalist observation field name
     note:       str = ""
+    # GenBank: Entrez search term, a regex that a feature's gene/product name
+    # must match, whether to also match the feature's /note, and the minimum
+    # length of the extracted region.
+    genbank_term:     str | None = None
+    genbank_feature:  str | None = None
+    genbank_use_note: bool = False
+    genbank_min_len:  int = 0
+
+
+def _any(*terms: str) -> str:
+    return "(" + " OR ".join(terms) + ")"
 
 
 # The most widely used iNaturalist barcode fields for each locus. Look a field
 # up at https://www.inaturalist.org/observation_fields/<field_id>.
 LOCI = [
-    Locus("ITS",  2330,  "DNA Barcode ITS",             "Fungal barcode (ITS1-5.8S-ITS2)"),
-    Locus("LSU",  14524, "DNA Barcode LSU",             "Nuclear large subunit rRNA (28S)"),
-    Locus("SSU",  14900, "DNA Barcode 18S",             "Nuclear small subunit rRNA (18S)"),
-    Locus("TEF1", 14901, "DNA Barcode TEF1",            "Translation elongation factor 1-alpha"),
-    Locus("RPB1", 16101, "DNA Barcode RPB1",            "RNA polymerase II largest subunit"),
-    Locus("RPB2", 14019, "DNA Barcode RPB2",            "RNA polymerase II second-largest subunit"),
-    Locus("COI",  824,   "DNA Barcode COI",             "Animal barcode (cytochrome c oxidase I)"),
-    Locus("rbcL", 19269, "DNA Barcode Sequence (RBCL)", "Plant barcode (RuBisCO large subunit)"),
+    Locus(
+        "ITS", 2330, "DNA Barcode ITS", "Fungal barcode (ITS1-5.8S-ITS2)",
+        _any('"internal transcribed spacer"[All Fields]', "ITS1[All Fields]",
+             "ITS2[All Fields]"),
+        # Most ITS records are a single misc_RNA described only by a note such
+        # as "contains ... internal transcribed spacer 1, 5.8S ...".
+        r"internal transcribed spacer|\bits ?[12]\b|\b5\.8s\b",
+        genbank_use_note=True, genbank_min_len=100,
+    ),
+    Locus(
+        "LSU", 14524, "DNA Barcode LSU", "Nuclear large subunit rRNA (28S)",
+        _any('"large subunit ribosomal RNA"[All Fields]', '"28S ribosomal RNA"[All Fields]',
+             '"25S ribosomal RNA"[All Fields]', '"26S ribosomal RNA"[All Fields]')
+        + " AND rRNA[Feature key]",
+        r"large subunit ribosomal rna|\b2[568]s (?:ribosomal rna|rrna)\b|^lsu$",
+        genbank_min_len=300,
+    ),
+    Locus(
+        "SSU", 14900, "DNA Barcode 18S", "Nuclear small subunit rRNA (18S)",
+        _any('"small subunit ribosomal RNA"[All Fields]', '"18S ribosomal RNA"[All Fields]')
+        + " AND rRNA[Feature key]",
+        r"small subunit ribosomal rna|\b18s (?:ribosomal rna|rrna)\b|^ssu$",
+        genbank_min_len=300,
+    ),
+    Locus(
+        "TEF1", 14901, "DNA Barcode TEF1", "Translation elongation factor 1-alpha",
+        _any("TEF1[Gene Name]", "TEF1A[Gene Name]", "EF1A[Gene Name]",
+             '"translation elongation factor 1-alpha"[All Fields]',
+             '"elongation factor 1-alpha"[All Fields]',
+             '"elongation factor 1 alpha"[All Fields]'),
+        r"\btef-?1(?:-?a|-?alpha)?\b|\bef-?1(?:-?a|-?alpha)\b|elongation factor 1[- ]?alpha",
+        genbank_min_len=200,
+    ),
+    Locus(
+        "RPB1", 16101, "DNA Barcode RPB1", "RNA polymerase II largest subunit",
+        _any("RPB1[Gene Name]", '"RNA polymerase II largest subunit"[All Fields]'),
+        r"\brpb1\b|rna polymerase ii largest subunit",
+        genbank_min_len=200,
+    ),
+    Locus(
+        "RPB2", 14019, "DNA Barcode RPB2", "RNA polymerase II second-largest subunit",
+        _any("RPB2[Gene Name]", '"RNA polymerase II second largest subunit"[All Fields]'),
+        r"\brpb2\b|rna polymerase ii second largest subunit",
+        genbank_min_len=200,
+    ),
+    Locus(
+        "COI", 824, "DNA Barcode COI", "Animal barcode (cytochrome c oxidase I)",
+        _any("COI[Gene Name]", "COX1[Gene Name]", "CO1[Gene Name]",
+             '"cytochrome c oxidase subunit I"[All Fields]',
+             '"cytochrome c oxidase subunit 1"[All Fields]',
+             '"cytochrome oxidase subunit I"[All Fields]'),
+        r"\b(?:coi|co1|cox1|coxi)\b|cytochrome (?:c )?oxidase subunit (?:i|1)\b",
+        genbank_min_len=300,
+    ),
+    Locus(
+        "rbcL", 19269, "DNA Barcode Sequence (RBCL)", "Plant barcode (RuBisCO large subunit)",
+        _any("rbcL[Gene Name]",
+             '"ribulose-1,5-bisphosphate carboxylase/oxygenase large subunit"[All Fields]'),
+        r"\brbcl\b|ribulose[- ]1,5[- ]bisphosphate carboxylase(?:/oxygenase)? large subunit",
+        genbank_min_len=300,
+    ),
 ]
 LOCI_BY_KEY = {locus.label.lower(): locus for locus in LOCI}
+
+# How GenBank records cite iNaturalist observations, e.g. "OMDL iNat # 171822039",
+# "iNaturalist.org #171822039", "iNat:171822039",
+# "inaturalist.org/observations/171822039".
+INAT_REF = re.compile(
+    r"\binat(?:uralist)?(?:\.org)?"
+    r"(?:/observations/|\s*(?:obs(?:ervation)?\.?)?\s*(?:#|no\.?|:)?\s*)"
+    r"(\d{5,12})\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class FastaRecord:
+    seq_id:     str                    # "iNat<obs id>" or a GenBank accession.version
+    name:       str
+    place:      str
+    seq:        str
+    accessions: list = field(default_factory=list)  # GenBank duplicates of an iNat record
+    inat_refs:  set = field(default_factory=set)    # iNat observations a GenBank record cites
+
+    def header(self) -> str:
+        """>id[_accession...]_name_place, with all whitespace collapsed to underscores."""
+        title = " ".join([self.seq_id, *self.accessions, self.name, self.place])
+        return ">" + re.sub(r"\s+", "_", title.strip())
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -86,16 +181,27 @@ def parse_locus(value: str) -> Locus:
         ) from None
 
 
+def parse_source(value: str) -> str:
+    value = value.lower()
+    if value not in SOURCES:
+        raise argparse.ArgumentTypeError(
+            f"unknown source {value!r} (choose from: {', '.join(SOURCES)})"
+        )
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Fetch DNA barcode sequences (ITS, LSU, TEF1, COI, ...) from "
-                    "iNaturalist and write them to FASTA, one file per locus.",
+                    "iNaturalist and GenBank and write them, combined, to FASTA, "
+                    "one file per locus.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  python fetch_barcodes.py --taxon-id 1678285\n"
-            "  python fetch_barcodes.py --taxon-id 1678285 --locus LSU\n"
             "  python fetch_barcodes.py --taxon-id 1678285 --locus ITS LSU TEF1 RPB2\n"
+            "  python fetch_barcodes.py --taxon-id 1678285 --source inat\n"
+            "  python fetch_barcodes.py --taxon-id 47170 --locus LSU --genbank-max 20000\n"
             "  python fetch_barcodes.py --taxon-id 1678285 --output pallidorubescens.fasta\n"
             '  python fetch_barcodes.py --taxon-id 47219 --field-name "DNA Barcode ITS #2"\n'
             "  python fetch_barcodes.py --list-loci\n"
@@ -116,6 +222,14 @@ def build_parser() -> argparse.ArgumentParser:
              f"({', '.join(locus.label for locus in LOCI)}). Default: ITS.",
     )
     parser.add_argument(
+        "--source",
+        type=parse_source,
+        nargs="+",
+        metavar="SOURCE",
+        default=None,
+        help="Where to fetch from: inat, genbank, or both (default: both).",
+    )
+    parser.add_argument(
         "--output",
         type=str,
         default=None,
@@ -127,13 +241,41 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Fetch a custom iNaturalist observation field by its exact name, "
-             "instead of a built-in locus.",
+             "instead of a built-in locus. iNaturalist only.",
     )
     parser.add_argument(
         "--field-id",
         type=int,
         default=None,
         help="Numeric ID of the custom field; requires --field-name.",
+    )
+    parser.add_argument(
+        "--ncbi-taxid",
+        type=int,
+        default=None,
+        help="NCBI taxonomy ID to search GenBank with. By default it is looked up "
+             "from the iNaturalist taxon name.",
+    )
+    parser.add_argument(
+        "--genbank-max",
+        type=int,
+        default=DEFAULT_GENBANK_MAX,
+        help="Maximum GenBank records to download per locus "
+             f"(default: {DEFAULT_GENBANK_MAX}).",
+    )
+    parser.add_argument(
+        "--ncbi-api-key",
+        type=str,
+        default=os.environ.get("NCBI_API_KEY"),
+        help="NCBI API key, for faster GenBank downloads "
+             "(default: the NCBI_API_KEY environment variable).",
+    )
+    parser.add_argument(
+        "--ncbi-email",
+        type=str,
+        default=os.environ.get("NCBI_EMAIL"),
+        help="Contact email NCBI asks API users to send "
+             "(default: the NCBI_EMAIL environment variable).",
     )
     parser.add_argument(
         "--list-loci",
@@ -168,13 +310,37 @@ def print_loci() -> None:
     for locus in LOCI:
         print(f"  {locus.label:<6} {locus.field_id:>8}  {locus.field_name:<29} {locus.note}")
     print(
+        "\nEvery built-in locus is fetched from both iNaturalist and GenBank.\n"
         "\nFor any other iNaturalist observation field, pass its exact name with\n"
         "--field-name (and optionally its numeric ID with --field-id). Browse fields at\n"
         "https://www.inaturalist.org/observation_fields?q=DNA+Barcode"
     )
 
 # ---------------------------------------------------------------------------
-# API helpers
+# HTTP
+# ---------------------------------------------------------------------------
+
+def http_get(url: str, params: dict, retries: int = 4) -> requests.Response:
+    """GET with retries on rate limiting (429), server errors and dropped connections."""
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.get(
+                url, params=params, timeout=60, headers={"User-Agent": NCBI_TOOL},
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == retries:
+                raise
+        else:
+            if resp.status_code != 429 and resp.status_code < 500:
+                resp.raise_for_status()
+                return resp
+            if attempt == retries:
+                resp.raise_for_status()
+        time.sleep(2 ** attempt)
+    raise AssertionError("unreachable")
+
+# ---------------------------------------------------------------------------
+# iNaturalist
 # ---------------------------------------------------------------------------
 
 def fetch_page(
@@ -201,20 +367,12 @@ def fetch_page(
         params["id_above"] = id_above
     else:
         params["page"] = page
-
-    resp = requests.get(
-        f"{BASE_URL}/observations",
-        params=params,
-        timeout=30,
-        headers={"Accept": "application/json"},
-    )
-    resp.raise_for_status()
-    return resp.json()
+    return http_get(f"{BASE_URL}/observations", params).json()
 
 
 def fetch_observations(taxon_id: int, field_name: str) -> list[dict]:
     """Fetch every observation of the taxon that has the named field set."""
-    print("Fetching page 1 ...", end=" ", flush=True)
+    print("  Fetching page 1 ...", end=" ", flush=True)
     data = fetch_page(taxon_id, field_name, page=1)
 
     total_results = data.get("total_results", 0)
@@ -228,7 +386,7 @@ def fetch_observations(taxon_id: int, field_name: str) -> list[dict]:
         fetched_so_far = len(all_observations)
         upper = min(fetched_so_far + PER_PAGE, total_results)
         print(
-            f"Fetching observations {fetched_so_far + 1}-{upper} "
+            f"  Fetching observations {fetched_so_far + 1}-{upper} "
             f"(id_above={last_id}) ...",
             end=" ", flush=True,
         )
@@ -245,25 +403,19 @@ def fetch_observations(taxon_id: int, field_name: str) -> list[dict]:
     return all_observations
 
 
-def fetch_taxon_name(taxon_id: int) -> str | None:
+def fetch_taxon(taxon_id: int) -> tuple[str | None, list[str]]:
     """
-    Return the scientific name (binomial) for a taxon ID, or None if it
-    cannot be resolved.
+    Return the scientific name of an iNaturalist taxon and the names of its
+    ancestors, or (None, []) if it cannot be resolved.
     """
-    resp = requests.get(
-        f"{BASE_URL}/taxa/{taxon_id}",
-        timeout=30,
-        headers={"Accept": "application/json"},
-    )
-    resp.raise_for_status()
-    results = resp.json().get("results", [])
-    if results:
-        return (results[0].get("name") or "").strip() or None
-    return None
+    results = http_get(f"{BASE_URL}/taxa/{taxon_id}", {}).json().get("results", [])
+    if not results:
+        return None, []
+    taxon = results[0]
+    name = (taxon.get("name") or "").strip() or None
+    ancestors = [a.get("name") for a in taxon.get("ancestors", []) if a.get("name")]
+    return name, ancestors
 
-# ---------------------------------------------------------------------------
-# Sequence helpers
-# ---------------------------------------------------------------------------
 
 def extract_barcode(observation: dict, field_id: int | None, field_name: str) -> str | None:
     """
@@ -289,16 +441,6 @@ def extract_barcode(observation: dict, field_id: int | None, field_name: str) ->
     return value if value else None
 
 
-def clean_sequence(seq: str) -> str:
-    """
-    Strip whitespace and non-IUPAC characters, then uppercase.
-    Valid characters: A C G T U R Y S W K M B D H V N -
-    """
-    seq = re.sub(r"\s+", "", seq).upper()
-    seq = re.sub(r"[^ACGTURYSWKMBDHVN\-]", "", seq)
-    return seq
-
-
 def get_binomial(obs: dict) -> str:
     """
     Return the scientific name (binomial) recorded on an observation,
@@ -308,17 +450,241 @@ def get_binomial(obs: dict) -> str:
     return (taxon.get("name") or "").strip() or "sp."
 
 
-def make_fasta_header(obs: dict) -> str:
+def inat_records(taxon_id: int, locus: Locus) -> list[FastaRecord]:
+    """Fetch a locus from iNaturalist as FASTA records."""
+    observations = fetch_observations(taxon_id, locus.field_name)
+    records = []
+    for obs in observations:
+        seq = clean_sequence(extract_barcode(obs, locus.field_id, locus.field_name) or "")
+        if seq:
+            records.append(FastaRecord(
+                seq_id=f"iNat{obs.get('id', 'unknown')}",
+                name=get_binomial(obs),
+                place=obs.get("place_guess") or "location_unknown",
+                seq=seq,
+            ))
+    blank = len(observations) - len(records)
+    if blank:
+        print(f"  Skipped {blank} observations whose barcode field is blank.")
+    return records
+
+# ---------------------------------------------------------------------------
+# NCBI / GenBank
+# ---------------------------------------------------------------------------
+
+class Ncbi:
+    """Minimal NCBI E-utilities client that keeps to NCBI's request-rate limits."""
+
+    def __init__(self, api_key: str | None = None, email: str | None = None):
+        self.base_params = {"tool": NCBI_TOOL}
+        if api_key:
+            self.base_params["api_key"] = api_key
+        if email:
+            self.base_params["email"] = email
+        # NCBI allows 3 requests/second without an API key and 10 with one.
+        self.delay = 0.11 if api_key else 0.34
+        self._last = 0.0
+
+    def get(self, endpoint: str, **params) -> requests.Response:
+        wait = self._last + self.delay - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return http_get(f"{NCBI_URL}/{endpoint}", {**self.base_params, **params})
+        finally:
+            self._last = time.monotonic()
+
+    def search(self, db: str, term: str, **params) -> dict:
+        resp = self.get("esearch.fcgi", db=db, term=term, retmode="json", **params)
+        return resp.json()["esearchresult"]
+
+
+def resolve_ncbi_taxid(
+    ncbi: Ncbi, name: str, inat_lineage: list[str],
+) -> tuple[int | None, str]:
     """
-    Build a FASTA header with underscores between every word:
-    >iNat<obs_id>_<binomial>_<place>
+    Look up the NCBI taxonomy ID for a scientific name. When the name is shared
+    by several taxa (e.g. "Bacillus", a bacterium and a stick insect), pick the
+    one whose NCBI lineage shares the most names with the iNaturalist lineage.
+    Returns (taxid, description) or (None, reason).
     """
-    obs_id    = obs.get("id", "unknown")
-    binomial  = get_binomial(obs)
-    place     = obs.get("place_guess") or "location_unknown"
-    title     = f"iNat{obs_id} {binomial} {place}"
-    title     = re.sub(r"\s+", "_", title.strip())
-    return f">{title}"
+    ids = ncbi.search("taxonomy", f'"{name}"[Scientific Name]').get("idlist", [])
+    if not ids:
+        return None, f"{name!r} is not in the NCBI taxonomy"
+    if len(ids) == 1:
+        return int(ids[0]), f"{name} (NCBI taxid {ids[0]})"
+
+    root = ET.fromstring(ncbi.get("efetch.fcgi", db="taxonomy", id=",".join(ids)).content)
+    wanted = {n.lower() for n in inat_lineage}
+    scored = []
+    for taxon in root.findall("Taxon"):
+        lineage = {n.strip().lower() for n in (taxon.findtext("Lineage") or "").split(";")}
+        scored.append((len(lineage & wanted), taxon.findtext("TaxId"),
+                       taxon.findtext("Lineage") or ""))
+    scored.sort(reverse=True)
+    if scored and scored[0][0] > 0 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+        return int(scored[0][1]), f"{name} (NCBI taxid {scored[0][1]})"
+    candidates = "; ".join(f"{taxid} ({lineage[-60:]})" for _, taxid, lineage in scored)
+    return None, f"{name!r} matches several NCBI taxa: {candidates}"
+
+
+def _qualifiers(feature: ET.Element) -> dict[str, list[str]]:
+    quals: dict[str, list[str]] = {}
+    for q in feature.iter("GBQualifier"):
+        quals.setdefault(q.findtext("GBQualifier_name") or "", []).append(
+            q.findtext("GBQualifier_value") or ""
+        )
+    return quals
+
+
+def reverse_complement(seq: str) -> str:
+    return seq.translate(str.maketrans(
+        "ACGTURYSWKMBDHVNacgturyswkmbdhvn",
+        "TGCAAYRSWMKVHDBNtgcaayrswmkvhdbn",
+    ))[::-1]
+
+
+def extract_region(gbseq: ET.Element, locus: Locus) -> str | None:
+    """
+    Return the part of a GenBank record annotated as the locus: the span from
+    the first to the last base of every feature whose gene/product name (and,
+    for some loci, note) matches. None if no feature matches.
+    """
+    seq = gbseq.findtext("GBSeq_sequence") or ""
+    if not seq or not locus.genbank_feature:
+        return None
+    pattern = re.compile(locus.genbank_feature, re.IGNORECASE)
+    names = ("gene", "product", "standard_name", "gene_synonym")
+    if locus.genbank_use_note:
+        names += ("note",)
+
+    starts, ends, minus = [], [], []
+    for feature in gbseq.iter("GBFeature"):
+        if feature.findtext("GBFeature_key") == "source":
+            continue
+        quals = _qualifiers(feature)
+        if not any(pattern.search(v) for n in names for v in quals.get(n, [])):
+            continue
+        for interval in feature.iter("GBInterval"):
+            start = interval.findtext("GBInterval_from")
+            end = interval.findtext("GBInterval_to")
+            if start is None or end is None:
+                continue
+            start, end = int(start), int(end)
+            starts.append(min(start, end))
+            ends.append(max(start, end))
+            minus.append(start > end)
+
+    if not starts:
+        return None
+    region = seq[min(starts) - 1:max(ends)]
+    if minus and all(minus):
+        region = reverse_complement(region)
+    return region
+
+
+def parse_gbseq(gbseq: ET.Element, locus: Locus) -> FastaRecord | None:
+    """Turn one GBSeq element into a FASTA record, or None if it lacks the locus."""
+    region = extract_region(gbseq, locus)
+    seq = clean_sequence(region or "")
+    if len(seq) < max(locus.genbank_min_len, 1):
+        return None
+
+    source = next(
+        (f for f in gbseq.iter("GBFeature") if f.findtext("GBFeature_key") == "source"),
+        None,
+    )
+    quals = _qualifiers(source) if source is not None else {}
+    place = (quals.get("geo_loc_name") or quals.get("country") or ["location_unknown"])[0]
+    # iNat references can sit in the definition, the comment, or any feature's
+    # qualifiers (isolate, specimen_voucher, note, ...).
+    refs_text = " ".join(
+        [gbseq.findtext("GBSeq_definition") or "", gbseq.findtext("GBSeq_comment") or ""]
+        + [q.findtext("GBQualifier_value") or "" for q in gbseq.iter("GBQualifier")]
+    )
+    return FastaRecord(
+        seq_id=gbseq.findtext("GBSeq_accession-version")
+        or gbseq.findtext("GBSeq_primary-accession") or "unknown",
+        name=(gbseq.findtext("GBSeq_organism") or "").strip() or "sp.",
+        place=place,
+        seq=seq,
+        inat_refs={int(m) for m in INAT_REF.findall(refs_text)},
+    )
+
+
+def genbank_records(ncbi: Ncbi, taxid: int, locus: Locus, limit: int) -> list[FastaRecord]:
+    """Fetch a locus from GenBank as FASTA records, trimmed to the locus region."""
+    term = (
+        f"txid{taxid}[Organism:exp] AND {locus.genbank_term} "
+        f"AND 1:{NCBI_MAX_RECORD_LEN}[SLEN]"
+    )
+    result = ncbi.search("nucleotide", term, usehistory="y", retmax=0)
+    total = int(result.get("count", 0))
+    print(f"  Searching GenBank ... {total} candidate records.")
+    if total > limit:
+        print(f"  Downloading only the first {limit} (raise --genbank-max for more).")
+    wanted = min(total, limit)
+
+    records, skipped = [], 0
+    for start in range(0, wanted, NCBI_BATCH):
+        count = min(NCBI_BATCH, wanted - start)
+        print(f"  Fetching GenBank records {start + 1}-{start + count} ...", end=" ", flush=True)
+        resp = ncbi.get(
+            "efetch.fcgi", db="nucleotide", rettype="gb", retmode="xml",
+            WebEnv=result["webenv"], query_key=result["querykey"],
+            retstart=start, retmax=count,
+        )
+        batch = ET.fromstring(resp.content).findall("GBSeq")
+        kept = [r for r in (parse_gbseq(g, locus) for g in batch) if r]
+        skipped += len(batch) - len(kept)
+        records.extend(kept)
+        print(f"kept {len(kept)} of {len(batch)}.")
+
+    if skipped:
+        print(
+            f"  Skipped {skipped} GenBank records with no {locus.label} feature of at "
+            f"least {locus.genbank_min_len} bp (e.g. records that only mention it)."
+        )
+    return records
+
+
+def merge_records(
+    inat: list[FastaRecord], genbank: list[FastaRecord],
+) -> tuple[list[FastaRecord], int]:
+    """
+    Combine iNaturalist and GenBank records. A GenBank record that cites an
+    iNaturalist observation already present is dropped, and its accession is
+    added to that observation's record. Returns (records, duplicates dropped).
+    """
+    by_obs = {}
+    for record in inat:
+        obs_id = record.seq_id.removeprefix("iNat")
+        if obs_id.isdigit():
+            by_obs[int(obs_id)] = record
+
+    kept, duplicates = [], 0
+    for record in genbank:
+        matches = [by_obs[i] for i in sorted(record.inat_refs) if i in by_obs]
+        if matches:
+            duplicates += 1
+            for match in matches:
+                match.accessions.append(record.seq_id)
+        else:
+            kept.append(record)
+    return inat + kept, duplicates
+
+# ---------------------------------------------------------------------------
+# Sequence helpers
+# ---------------------------------------------------------------------------
+
+def clean_sequence(seq: str) -> str:
+    """
+    Strip whitespace and non-IUPAC characters, then uppercase.
+    Valid characters: A C G T U R Y S W K M B D H V N -
+    """
+    seq = re.sub(r"\s+", "", seq).upper()
+    seq = re.sub(r"[^ACGTURYSWKMBDHVN\-]", "", seq)
+    return seq
 
 
 def sanitize_for_filename(name: str) -> str:
@@ -334,55 +700,73 @@ def sanitize_for_filename(name: str) -> str:
 # Main
 # ---------------------------------------------------------------------------
 
-def fetch_locus(taxon_id: int, locus: Locus, output: str) -> int:
-    """Fetch one locus and write it to `output`. Returns the record count."""
+@dataclass
+class LocusResult:
+    locus:      Locus
+    output:     str
+    inat:       int = 0
+    genbank:    int = 0
+    duplicates: int = 0
+    written:    int = 0
+
+
+def fetch_locus(
+    taxon_id: int,
+    locus: Locus,
+    output: str,
+    sources: list[str],
+    ncbi: Ncbi,
+    ncbi_taxid: int | None,
+    genbank_max: int,
+) -> LocusResult:
+    """Fetch one locus from every source and write the combined FASTA file."""
+    result = LocusResult(locus, output)
     id_text = f"ID {locus.field_id}" if locus.field_id is not None else "ID not given"
     print(f"=== {locus.label} ===")
-    print(f"Field:        {locus.field_name!r} ({id_text})")
-    print(f"Output file:  {output}\n")
+    print(f"Output file:  {output}")
 
-    all_observations = fetch_observations(taxon_id, locus.field_name)
+    inat: list[FastaRecord] = []
+    if "inat" in sources:
+        print(f"\niNaturalist field {locus.field_name!r} ({id_text}):")
+        inat = inat_records(taxon_id, locus)
+        result.inat = len(inat)
 
-    if not all_observations:
+    genbank: list[FastaRecord] = []
+    if "genbank" in sources:
+        print("\nGenBank:")
+        if not locus.genbank_term:
+            print("  Skipped: custom --field-name fields are fetched from iNaturalist only.")
+        elif ncbi_taxid is None:
+            print("  Skipped: no NCBI taxon (see above).")
+        else:
+            genbank = genbank_records(ncbi, ncbi_taxid, locus, genbank_max)
+            result.genbank = len(genbank)
+
+    records, result.duplicates = merge_records(inat, genbank)
+    print(
+        f"\n{result.inat} from iNaturalist, {result.genbank} from GenBank"
+        f" ({result.duplicates} already on iNaturalist)."
+    )
+
+    if not records:
         print(
-            f"\nNo observations with the {locus.field_name!r} field. Suggestions:\n"
+            "No sequences found, so no file was written. Suggestions:\n"
             "  - Confirm the taxon ID is correct at: "
             f"https://www.inaturalist.org/taxa/{taxon_id}\n"
             "  - For a custom --field-name, it must match the iNaturalist\n"
             "    observation field name exactly.\n"
-            "  - The taxon may be inactive or merged, or nobody has recorded\n"
-            "    this locus for it yet."
+            "  - Nobody may have sequenced this locus for this taxon yet."
         )
-        return 0
-
-    print(f"\nRetrieved {len(all_observations)} observations total.")
-
-    records = []
-    for obs in all_observations:
-        barcode = extract_barcode(obs, locus.field_id, locus.field_name)
-        if barcode:
-            seq = clean_sequence(barcode)
-            if seq:
-                records.append((obs, seq))
-
-    print(f"Observations with a non-empty barcode: {len(records)}")
-
-    if not records:
-        print(
-            "\nNo barcode sequences found. Possible causes:\n"
-            "  - The field ID does not match the field name.\n"
-            "  - Observations have the field but the value is blank."
-        )
-        return 0
+        return result
 
     with open(output, "w", encoding="utf-8") as fh:
-        for obs, seq in records:
-            fh.write(make_fasta_header(obs) + "\n")
-            fh.write(seq + "\n")
+        for record in records:
+            fh.write(record.header() + "\n")
+            fh.write(record.seq + "\n")
             fh.write("\n")
-
-    print(f"\nWrote {len(records)} FASTA records to: {output}")
-    return len(records)
+    result.written = len(records)
+    print(f"Wrote {len(records)} FASTA records to: {output}")
+    return result
 
 
 def main():
@@ -395,31 +779,57 @@ def main():
 
     if args.taxon_id is None:
         parser.error("--taxon-id is required.")
+    if args.genbank_max < 1:
+        parser.error("--genbank-max must be at least 1.")
 
     loci = resolve_loci(args, parser)
     if args.output and len(loci) > 1:
         parser.error("--output can only be used with a single locus.")
+    sources = list(dict.fromkeys(args.source or SOURCES))
 
     taxon_id = args.taxon_id
+    ncbi = Ncbi(args.ncbi_api_key, args.ncbi_email)
 
-    # Resolve the taxon's binomial for filename/record keeping.
+    # Resolve the taxon's name for filenames and the GenBank search.
     print("Resolving taxon name ...", end=" ", flush=True)
     try:
-        binomial = fetch_taxon_name(taxon_id)
+        binomial, lineage = fetch_taxon(taxon_id)
     except requests.RequestException as exc:
-        binomial = None
+        binomial, lineage = None, []
         print(f"could not resolve ({exc}).")
     else:
         print(binomial or "not found.")
 
+    ncbi_taxid = None
+    if "genbank" in sources and any(locus.genbank_term for locus in loci):
+        if args.ncbi_taxid is not None:
+            ncbi_taxid = args.ncbi_taxid
+            ncbi_text = f"NCBI taxid {ncbi_taxid} (from --ncbi-taxid)"
+        elif binomial:
+            print("Resolving NCBI taxon ...", end=" ", flush=True)
+            try:
+                ncbi_taxid, ncbi_text = resolve_ncbi_taxid(ncbi, binomial, lineage)
+            except (requests.RequestException, ET.ParseError, KeyError) as exc:
+                ncbi_text = f"lookup failed ({exc})"
+            print(ncbi_text if ncbi_taxid else "not found.")
+        else:
+            ncbi_text = "unknown, because the iNaturalist taxon name is unknown"
+        if ncbi_taxid is None:
+            print(
+                f"GenBank will be skipped: {ncbi_text}.\n"
+                "  Find the taxon at https://www.ncbi.nlm.nih.gov/taxonomy and pass\n"
+                "  its ID with --ncbi-taxid (e.g. the genus for a provisional name)."
+            )
+
     print(f"Taxon ID:     {taxon_id}")
     print(f"Taxon name:   {binomial or 'unknown'}")
+    print(f"Sources:      {', '.join(sources)}")
     print(f"Loci:         {', '.join(locus.label for locus in loci)}\n")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     prefix = f"{sanitize_for_filename(binomial)}_" if binomial else "taxon_"
 
-    summary = []
+    results = []
     for i, locus in enumerate(loci):
         if i:
             time.sleep(REQUEST_DELAY)
@@ -430,13 +840,19 @@ def main():
             # <iNat-barcodes>/<binomial>_<taxon_id>_<locus>.fasta
             filename = f"{prefix}{taxon_id}_{locus.label}.fasta"
         output = os.path.join(OUTPUT_DIR, filename)
-        summary.append((locus, fetch_locus(taxon_id, locus, output), output))
+        results.append(fetch_locus(
+            taxon_id, locus, output, sources, ncbi, ncbi_taxid, args.genbank_max,
+        ))
 
     if len(loci) > 1:
         print("\nSummary:")
-        for locus, count, output in summary:
-            where = output if count else "(no file written)"
-            print(f"  {locus.label:<6} {count:>6} sequences  {where}")
+        print(f"  {'Locus':<6} {'iNat':>6} {'GenBank':>8} {'Dupes':>6} {'Total':>6}  File")
+        for r in results:
+            where = r.output if r.written else "(no file written)"
+            print(
+                f"  {r.locus.label:<6} {r.inat:>6} {r.genbank:>8} "
+                f"{r.duplicates:>6} {r.written:>6}  {where}"
+            )
     print("Done.")
 
 

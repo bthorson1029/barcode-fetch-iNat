@@ -59,9 +59,9 @@ example rather than pasting real records.
 
 ## Scope
 
-This tool does one thing: pull DNA barcode sequences out of iNaturalist observations and write
-FASTA. Changes that keep it small, dependency-light, and polite to the public API are the
-easiest to merge. If you have an idea that would meaningfully expand the scope, open an issue
+This tool does one thing: pull DNA barcode sequences out of iNaturalist observations and GenBank
+and write FASTA. Changes that keep it small, dependency-light, and polite to the public APIs are
+the easiest to merge. If you have an idea that would meaningfully expand the scope, open an issue
 to discuss it before writing code.
 
 ## Code of Conduct

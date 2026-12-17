@@ -1,0 +1,159 @@
+"""Offline tests for the GenBank parsing and merging logic. No network access."""
+
+import os
+import sys
+import unittest
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import fetch_barcodes as fb  # noqa: E402
+
+ITS = fb.LOCI_BY_KEY["its"]
+LSU = fb.LOCI_BY_KEY["lsu"]
+TEF1 = fb.LOCI_BY_KEY["tef1"]
+RPB1 = fb.LOCI_BY_KEY["rpb1"]
+RPB2 = fb.LOCI_BY_KEY["rpb2"]
+COI = fb.LOCI_BY_KEY["coi"]
+
+
+def feature(key, intervals, **quals):
+    ivs = "".join(
+        f"<GBInterval><GBInterval_from>{a}</GBInterval_from>"
+        f"<GBInterval_to>{b}</GBInterval_to></GBInterval>"
+        for a, b in intervals
+    )
+    qs = "".join(
+        f"<GBQualifier><GBQualifier_name>{n}</GBQualifier_name>"
+        f"<GBQualifier_value>{v}</GBQualifier_value></GBQualifier>"
+        for n, v in quals.items()
+    )
+    return (
+        f"<GBFeature><GBFeature_key>{key}</GBFeature_key>"
+        f"<GBFeature_intervals>{ivs}</GBFeature_intervals>"
+        f"<GBFeature_quals>{qs}</GBFeature_quals></GBFeature>"
+    )
+
+
+def gbseq(seq, features, accession="AB123456.1", organism="Amanita muscaria",
+          definition="test record", **source_quals):
+    source = feature("source", [(1, len(seq))], organism=organism, **source_quals)
+    return ET.fromstring(
+        "<GBSeq>"
+        f"<GBSeq_definition>{definition}</GBSeq_definition>"
+        f"<GBSeq_accession-version>{accession}</GBSeq_accession-version>"
+        f"<GBSeq_organism>{organism}</GBSeq_organism>"
+        f"<GBSeq_sequence>{seq}</GBSeq_sequence>"
+        f"<GBSeq_feature-table>{source}{''.join(features)}</GBSeq_feature-table>"
+        "</GBSeq>"
+    )
+
+
+class ExtractRegionTests(unittest.TestCase):
+    def test_its_amplicon_described_by_note(self):
+        rec = gbseq("acgt" * 50, [feature(
+            "misc_RNA", [(1, 200)],
+            note="contains small subunit ribosomal RNA, internal transcribed spacer 1, "
+                 "5.8S ribosomal RNA, internal transcribed spacer 2, and large subunit "
+                 "ribosomal RNA",
+        )])
+        self.assertEqual(fb.extract_region(rec, ITS), "acgt" * 50)
+
+    def test_lsu_ignores_notes_so_its_amplicons_are_not_lsu(self):
+        rec = gbseq("acgt" * 100, [feature(
+            "misc_RNA", [(1, 400)],
+            note="contains internal transcribed spacer 1 and large subunit ribosomal RNA",
+        )])
+        self.assertIsNone(fb.extract_region(rec, LSU))
+
+    def test_its_spans_separate_its1_58s_its2_features_only(self):
+        seq = "a" * 10 + "c" * 30 + "g" * 20 + "t" * 30 + "a" * 300
+        rec = gbseq(seq, [
+            feature("rRNA", [(1, 10)], product="18S ribosomal RNA"),
+            feature("misc_RNA", [(11, 40)], product="internal transcribed spacer 1"),
+            feature("rRNA", [(41, 60)], product="5.8S ribosomal RNA"),
+            feature("misc_RNA", [(61, 90)], product="internal transcribed spacer 2"),
+            feature("rRNA", [(91, 390)], product="large subunit ribosomal RNA"),
+        ])
+        self.assertEqual(fb.extract_region(rec, ITS), "c" * 30 + "g" * 20 + "t" * 30)
+        self.assertEqual(fb.extract_region(rec, LSU), "a" * 300)
+
+    def test_cds_with_introns_keeps_whole_span(self):
+        rec = gbseq("acgt" * 60, [feature(
+            "CDS", [(1, 100), (151, 240)], product="translation elongation factor 1-alpha",
+        )])
+        self.assertEqual(fb.extract_region(rec, TEF1), ("acgt" * 60)[:240])
+
+    def test_minus_strand_is_reverse_complemented(self):
+        rec = gbseq("aaaaccccgg", [feature("gene", [(8, 3)], gene="RPB2")])
+        self.assertEqual(fb.extract_region(rec, RPB2), fb.reverse_complement("aaccccgg"[:6]))
+
+    def test_rpb1_does_not_match_rpb2_product(self):
+        rec = gbseq("acgt" * 100, [feature(
+            "CDS", [(1, 400)], product="RNA polymerase II second largest subunit",
+        )])
+        self.assertIsNone(fb.extract_region(rec, RPB1))
+        self.assertIsNotNone(fb.extract_region(rec, RPB2))
+
+    def test_coi_does_not_match_subunit_ii(self):
+        rec = gbseq("acgt" * 100, [feature(
+            "CDS", [(1, 400)], product="cytochrome c oxidase subunit II",
+        )])
+        self.assertIsNone(fb.extract_region(rec, COI))
+
+
+class ParseGbseqTests(unittest.TestCase):
+    def test_header_fields_and_inat_reference(self):
+        rec = gbseq(
+            "acgt" * 50,
+            [feature("misc_RNA", [(1, 200)], note="internal transcribed spacer 1")],
+            accession="OR987386.1", organism="Amanita jacksonii",
+            isolate="OMDL iNat # 171822039", geo_loc_name="USA: Ohio, Lake County",
+        )
+        record = fb.parse_gbseq(rec, ITS)
+        self.assertEqual(record.seq, "ACGT" * 50)
+        self.assertEqual(record.inat_refs, {171822039})
+        self.assertEqual(record.header(), ">OR987386.1_Amanita_jacksonii_USA:_Ohio,_Lake_County")
+
+    def test_region_shorter_than_minimum_is_dropped(self):
+        rec = gbseq("acgt" * 100, [feature(
+            "rRNA", [(1, 50)], product="large subunit ribosomal RNA",
+        )])
+        self.assertIsNone(fb.parse_gbseq(rec, LSU))
+
+
+class InatRefTests(unittest.TestCase):
+    def test_reference_formats(self):
+        for text, expected in [
+            ("OMDL iNat # 171822039", "171822039"),
+            ("iNaturalist.org #171822039;", "171822039"),
+            ("JLFN AZ iNaturalist # 12345678", "12345678"),
+            ("iNat:98765432", "98765432"),
+            ("iNat98765432", "98765432"),
+            ("https://www.inaturalist.org/observations/55555555", "55555555"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(fb.INAT_REF.findall(text), [expected])
+
+    def test_no_false_positives(self):
+        for text in ["denatured 123456", "voucher MO-123456", "inat 12"]:
+            with self.subTest(text=text):
+                self.assertEqual(fb.INAT_REF.findall(text), [])
+
+
+class MergeTests(unittest.TestCase):
+    def test_genbank_copy_of_inat_observation_is_dropped(self):
+        inat = [fb.FastaRecord("iNat111111", "Amanita x", "Ohio", "ACGT")]
+        genbank = [
+            fb.FastaRecord("OR000001.1", "Amanita x", "USA", "ACGT", inat_refs={111111}),
+            fb.FastaRecord("OR000002.1", "Amanita y", "USA", "ACGA", inat_refs={999999}),
+            fb.FastaRecord("OR000003.1", "Amanita z", "USA", "ACGG"),
+        ]
+        records, duplicates = fb.merge_records(inat, genbank)
+        self.assertEqual(duplicates, 1)
+        self.assertEqual([r.seq_id for r in records], ["iNat111111", "OR000002.1", "OR000003.1"])
+        self.assertEqual(records[0].header(), ">iNat111111_OR000001.1_Amanita_x_Ohio")
+
+
+if __name__ == "__main__":
+    unittest.main()

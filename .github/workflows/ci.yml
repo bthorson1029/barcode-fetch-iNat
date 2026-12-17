@@ -38,6 +38,9 @@ jobs:
       - name: Compile
         run: python -m compileall -q fetch_barcodes.py
 
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
       # Exercises argparse and every import without touching the network.
       - name: Smoke test
         run: |
