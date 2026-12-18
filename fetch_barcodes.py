@@ -2,8 +2,8 @@
 """
 fetch_barcodes.py
 
-Fetches DNA barcode sequences for a taxon from iNaturalist and NCBI GenBank
-and writes them, combined, to one FASTA file per locus (ITS by default).
+Fetches DNA barcode sequences for one or more taxa from iNaturalist and NCBI
+GenBank and writes them, combined, to one FASTA file per locus (ITS by default).
 
 - iNaturalist: every observation of the taxon with the locus's barcode
   observation field filled in.
@@ -17,6 +17,7 @@ accession is added to its header.
 
 Usage:
     python fetch_barcodes.py --taxon-id 1678285
+    python fetch_barcodes.py --taxon-id 48715 1678285
     python fetch_barcodes.py --taxon-id 1678285 --locus ITS LSU TEF1 RPB2
     python fetch_barcodes.py --taxon-id 1678285 --source inat
     python fetch_barcodes.py --taxon-id 1678285 --field-name "DNA Barcode ITS #2"
@@ -29,6 +30,7 @@ Dependencies:
 """
 
 import argparse
+import hashlib
 import os
 import re
 import time
@@ -51,7 +53,9 @@ NCBI_URL            = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 NCBI_TOOL           = "barcode-fetch-iNat"
 NCBI_BATCH          = 200      # GenBank records per efetch request
 NCBI_MAX_RECORD_LEN = 10000    # skip longer records (genomes, contigs)
-DEFAULT_GENBANK_MAX = 5000     # default cap on GenBank records per locus
+DEFAULT_GENBANK_MAX = 5000     # default cap on GenBank records per taxon and locus
+
+MAX_IDS_IN_FILENAME = 5        # longer taxon lists are shortened to a count and hash
 
 SOURCES = ("inat", "genbank")
 
@@ -190,6 +194,15 @@ def parse_source(value: str) -> str:
     return value
 
 
+def parse_ncbi_taxid(value: str) -> int | None:
+    """An NCBI taxonomy ID, or "auto" (None) to look it up from the taxon name."""
+    if value.lower() == "auto":
+        return None
+    if not value.isdigit():
+        raise argparse.ArgumentTypeError(f"{value!r} is not an NCBI taxonomy ID or 'auto'")
+    return int(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Fetch DNA barcode sequences (ITS, LSU, TEF1, COI, ...) from "
@@ -199,6 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  python fetch_barcodes.py --taxon-id 1678285\n"
+            "  python fetch_barcodes.py --taxon-id 48715 1678285\n"
             "  python fetch_barcodes.py --taxon-id 1678285 --locus ITS LSU TEF1 RPB2\n"
             "  python fetch_barcodes.py --taxon-id 1678285 --source inat\n"
             "  python fetch_barcodes.py --taxon-id 47170 --locus LSU --genbank-max 20000\n"
@@ -210,7 +224,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--taxon-id",
         type=int,
-        help="iNaturalist numeric taxon ID (found in the taxon page URL). Required.",
+        nargs="+",
+        metavar="ID",
+        help="One or more iNaturalist numeric taxon IDs (found in the taxon page "
+             "URL). Several taxa are combined into the same file. Required.",
     )
     parser.add_argument(
         "--locus",
@@ -234,7 +251,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Output FASTA filename (written inside iNat-barcodes/); only valid "
-             "with a single locus. Defaults to <binomial>_<taxon_id>_<locus>.fasta.",
+             "with a single locus. Defaults to <binomial>_<taxon_id>_<locus>.fasta, "
+             "or combined_<taxon_ids>_<locus>.fasta for several taxa.",
     )
     parser.add_argument(
         "--field-name",
@@ -251,16 +269,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ncbi-taxid",
-        type=int,
+        type=parse_ncbi_taxid,
+        nargs="+",
+        metavar="ID",
         default=None,
-        help="NCBI taxonomy ID to search GenBank with. By default it is looked up "
-             "from the iNaturalist taxon name.",
+        help="NCBI taxonomy ID to search GenBank with, one per --taxon-id in the "
+             "same order; use 'auto' to look one up. By default every ID is looked "
+             "up from the iNaturalist taxon name.",
     )
     parser.add_argument(
         "--genbank-max",
         type=int,
         default=DEFAULT_GENBANK_MAX,
-        help="Maximum GenBank records to download per locus "
+        help="Maximum GenBank records to download per taxon and locus "
              f"(default: {DEFAULT_GENBANK_MAX}).",
     )
     parser.add_argument(
@@ -701,6 +722,17 @@ def sanitize_for_filename(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 @dataclass
+class Taxon:
+    inat_id:     int
+    name:        str | None = None
+    ncbi_taxid:  int | None = None
+    exists:      bool = True    # False once iNaturalist says there is no such ID
+
+    def label(self) -> str:
+        return f"{self.name or 'unknown taxon'} ({self.inat_id})"
+
+
+@dataclass
 class LocusResult:
     locus:      Locus
     output:     str
@@ -710,49 +742,139 @@ class LocusResult:
     written:    int = 0
 
 
+def resolve_taxon(
+    inat_id: int, ncbi: Ncbi, use_genbank: bool, ncbi_taxid: int | None = None,
+) -> Taxon:
+    """Look up a taxon's name and, if GenBank is used, its NCBI taxonomy ID."""
+    taxon = Taxon(inat_id, ncbi_taxid=ncbi_taxid)
+    lineage: list[str] = []
+    print(f"Resolving taxon {inat_id} ...", end=" ", flush=True)
+    try:
+        taxon.name, lineage = fetch_taxon(inat_id)
+    except requests.RequestException as exc:
+        print(f"could not resolve ({exc}).")
+    else:
+        print(taxon.name or "not found.")
+        if not taxon.name:
+            taxon.exists = False
+            return taxon
+
+    if not use_genbank:
+        return taxon
+    if ncbi_taxid is not None:
+        print(f"  Using NCBI taxid {ncbi_taxid} (from --ncbi-taxid).")
+        return taxon
+
+    if taxon.name:
+        print("  Resolving NCBI taxon ...", end=" ", flush=True)
+        try:
+            taxon.ncbi_taxid, text = resolve_ncbi_taxid(ncbi, taxon.name, lineage)
+        except (requests.RequestException, ET.ParseError, KeyError) as exc:
+            text = f"lookup failed ({exc})"
+        print(text if taxon.ncbi_taxid else "not found.")
+    else:
+        text = "the iNaturalist taxon name is unknown"
+    if taxon.ncbi_taxid is None:
+        print(
+            f"  GenBank will be skipped for this taxon: {text}.\n"
+            "  Find the taxon at https://www.ncbi.nlm.nih.gov/taxonomy and pass\n"
+            "  its ID with --ncbi-taxid (e.g. the genus for a provisional name)."
+        )
+    return taxon
+
+
+def default_filename(taxa: list[Taxon], locus: Locus) -> str:
+    """
+    <binomial>_<taxon_id>_<locus>.fasta for one taxon, or
+    combined_<taxon_id>_<taxon_id>..._<locus>.fasta for several. Long lists are
+    shortened to a count and a hash of the IDs, so that different lists never
+    overwrite each other's file.
+    """
+    if len(taxa) == 1:
+        name = sanitize_for_filename(taxa[0].name or "") or "taxon"
+        return f"{name}_{taxa[0].inat_id}_{locus.label}.fasta"
+    ids = "_".join(str(t) for t in sorted(t.inat_id for t in taxa))
+    if len(taxa) > MAX_IDS_IN_FILENAME:
+        ids = f"{len(taxa)}taxa_{hashlib.sha256(ids.encode()).hexdigest()[:8]}"
+    return f"combined_{ids}_{locus.label}.fasta"
+
+
+def add_new(records: list[FastaRecord], new: list[FastaRecord]) -> int:
+    """Append the records whose ID is not in the list yet. Returns how many were added."""
+    seen = {r.seq_id for r in records}
+    added = [r for r in new if r.seq_id not in seen]
+    records.extend(added)
+    return len(added)
+
+
 def fetch_locus(
-    taxon_id: int,
+    taxa: list[Taxon],
     locus: Locus,
     output: str,
     sources: list[str],
     ncbi: Ncbi,
-    ncbi_taxid: int | None,
     genbank_max: int,
 ) -> LocusResult:
-    """Fetch one locus from every source and write the combined FASTA file."""
+    """Fetch one locus for every taxon and source and write the combined FASTA file."""
     result = LocusResult(locus, output)
     id_text = f"ID {locus.field_id}" if locus.field_id is not None else "ID not given"
     print(f"=== {locus.label} ===")
     print(f"Output file:  {output}")
 
+    # Taxa can overlap (a genus and one of its species), so records already
+    # collected for an earlier taxon are not added again.
     inat: list[FastaRecord] = []
-    if "inat" in sources:
-        print(f"\niNaturalist field {locus.field_name!r} ({id_text}):")
-        inat = inat_records(taxon_id, locus)
-        result.inat = len(inat)
-
     genbank: list[FastaRecord] = []
-    if "genbank" in sources:
-        print("\nGenBank:")
-        if not locus.genbank_term:
-            print("  Skipped: custom --field-name fields are fetched from iNaturalist only.")
-        elif ncbi_taxid is None:
-            print("  Skipped: no NCBI taxon (see above).")
-        else:
-            genbank = genbank_records(ncbi, ncbi_taxid, locus, genbank_max)
-            result.genbank = len(genbank)
+    searched_taxids = set()
+    empty = []
+    for i, taxon in enumerate(taxa):
+        if len(taxa) > 1:
+            print(f"\n--- {taxon.label()} ---")
+        found = 0
 
+        if "inat" in sources:
+            if i:
+                time.sleep(REQUEST_DELAY)
+            print(f"\niNaturalist field {locus.field_name!r} ({id_text}):")
+            records = inat_records(taxon.inat_id, locus)
+            found += len(records)
+            repeats = len(records) - add_new(inat, records)
+            if repeats:
+                print(f"  {repeats} were already fetched for an earlier taxon.")
+
+        if "genbank" in sources:
+            print("\nGenBank:")
+            if not locus.genbank_term:
+                print("  Skipped: custom --field-name fields are fetched from iNaturalist only.")
+            elif taxon.ncbi_taxid is None:
+                print("  Skipped: no NCBI taxon (see above).")
+            elif taxon.ncbi_taxid in searched_taxids:
+                print(f"  Skipped: NCBI taxid {taxon.ncbi_taxid} was already searched.")
+            else:
+                searched_taxids.add(taxon.ncbi_taxid)
+                records = genbank_records(ncbi, taxon.ncbi_taxid, locus, genbank_max)
+                found += len(records)
+                repeats = len(records) - add_new(genbank, records)
+                if repeats:
+                    print(f"  {repeats} were already fetched for an earlier taxon.")
+
+        if not found:
+            empty.append(taxon)
+
+    result.inat, result.genbank = len(inat), len(genbank)
     records, result.duplicates = merge_records(inat, genbank)
     print(
         f"\n{result.inat} from iNaturalist, {result.genbank} from GenBank"
         f" ({result.duplicates} already on iNaturalist)."
     )
+    if len(taxa) > 1 and empty:
+        print(f"No {locus.label} sequences found for: {', '.join(t.label() for t in empty)}")
 
     if not records:
+        urls = "".join(f"      https://www.inaturalist.org/taxa/{t.inat_id}\n" for t in taxa)
         print(
             "No sequences found, so no file was written. Suggestions:\n"
-            "  - Confirm the taxon ID is correct at: "
-            f"https://www.inaturalist.org/taxa/{taxon_id}\n"
+            f"  - Confirm the taxon ID is correct at:\n{urls}"
             "  - For a custom --field-name, it must match the iNaturalist\n"
             "    observation field name exactly.\n"
             "  - Nobody may have sequenced this locus for this taxon yet."
@@ -781,68 +903,47 @@ def main():
         parser.error("--taxon-id is required.")
     if args.genbank_max < 1:
         parser.error("--genbank-max must be at least 1.")
+    if args.ncbi_taxid is not None and len(args.ncbi_taxid) != len(args.taxon_id):
+        parser.error(
+            f"--ncbi-taxid needs one value per --taxon-id, in the same order (got "
+            f"{len(args.ncbi_taxid)} for {len(args.taxon_id)} taxa). Use 'auto' for "
+            "any that should be looked up."
+        )
 
     loci = resolve_loci(args, parser)
     if args.output and len(loci) > 1:
         parser.error("--output can only be used with a single locus.")
     sources = list(dict.fromkeys(args.source or SOURCES))
-
-    taxon_id = args.taxon_id
     ncbi = Ncbi(args.ncbi_api_key, args.ncbi_email)
 
-    # Resolve the taxon's name for filenames and the GenBank search.
-    print("Resolving taxon name ...", end=" ", flush=True)
-    try:
-        binomial, lineage = fetch_taxon(taxon_id)
-    except requests.RequestException as exc:
-        binomial, lineage = None, []
-        print(f"could not resolve ({exc}).")
-    else:
-        print(binomial or "not found.")
+    # Resolve names for filenames and the GenBank search, ignoring repeated IDs.
+    use_genbank = "genbank" in sources and any(locus.genbank_term for locus in loci)
+    overrides = args.ncbi_taxid or [None] * len(args.taxon_id)
+    taxa: list[Taxon] = []
+    for inat_id, ncbi_taxid in zip(args.taxon_id, overrides, strict=True):
+        if inat_id not in {t.inat_id for t in taxa}:
+            taxa.append(resolve_taxon(inat_id, ncbi, use_genbank, ncbi_taxid))
 
-    ncbi_taxid = None
-    if "genbank" in sources and any(locus.genbank_term for locus in loci):
-        if args.ncbi_taxid is not None:
-            ncbi_taxid = args.ncbi_taxid
-            ncbi_text = f"NCBI taxid {ncbi_taxid} (from --ncbi-taxid)"
-        elif binomial:
-            print("Resolving NCBI taxon ...", end=" ", flush=True)
-            try:
-                ncbi_taxid, ncbi_text = resolve_ncbi_taxid(ncbi, binomial, lineage)
-            except (requests.RequestException, ET.ParseError, KeyError) as exc:
-                ncbi_text = f"lookup failed ({exc})"
-            print(ncbi_text if ncbi_taxid else "not found.")
-        else:
-            ncbi_text = "unknown, because the iNaturalist taxon name is unknown"
-        if ncbi_taxid is None:
-            print(
-                f"GenBank will be skipped: {ncbi_text}.\n"
-                "  Find the taxon at https://www.ncbi.nlm.nih.gov/taxonomy and pass\n"
-                "  its ID with --ncbi-taxid (e.g. the genus for a provisional name)."
-            )
+    missing = [str(t.inat_id) for t in taxa if not t.exists]
+    if missing:
+        parser.error(
+            f"no iNaturalist taxon with ID {', '.join(missing)}. Nothing was fetched; "
+            "check the number in the taxon page URL."
+        )
 
-    print(f"Taxon ID:     {taxon_id}")
-    print(f"Taxon name:   {binomial or 'unknown'}")
+    print(f"\nTaxa:         {', '.join(t.label() for t in taxa)}")
     print(f"Sources:      {', '.join(sources)}")
     print(f"Loci:         {', '.join(locus.label for locus in loci)}\n")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    prefix = f"{sanitize_for_filename(binomial)}_" if binomial else "taxon_"
-
     results = []
     for i, locus in enumerate(loci):
         if i:
             time.sleep(REQUEST_DELAY)
             print()
-        if args.output:
-            filename = os.path.basename(args.output)
-        else:
-            # <iNat-barcodes>/<binomial>_<taxon_id>_<locus>.fasta
-            filename = f"{prefix}{taxon_id}_{locus.label}.fasta"
+        filename = os.path.basename(args.output or "") or default_filename(taxa, locus)
         output = os.path.join(OUTPUT_DIR, filename)
-        results.append(fetch_locus(
-            taxon_id, locus, output, sources, ncbi, ncbi_taxid, args.genbank_max,
-        ))
+        results.append(fetch_locus(taxa, locus, output, sources, ncbi, args.genbank_max))
 
     if len(loci) > 1:
         print("\nSummary:")

@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   taxon and combined with the iNaturalist sequences in the same FASTA file. GenBank sequences are
   trimmed to the annotated locus region. GenBank records that cite an iNaturalist observation
   already in the file are dropped, and their accession is added to that observation's header.
+- `--taxon-id` accepts several IDs and combines their sequences into the same FASTA file, named
+  `combined_<taxon_ids>_<locus>.fasta` by default. Records shared by overlapping taxa are
+  written once.
 - `--source` selects `inat`, `genbank`, or both (the default).
 - `--ncbi-taxid`, `--genbank-max`, `--ncbi-api-key`, and `--ncbi-email` options for GenBank.
 - Retries with backoff when iNaturalist or NCBI rate-limits a request or returns a server error.
@@ -39,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A taxon ID that does not exist on iNaturalist now gives a clear error instead of a traceback.
 - Field-name matching is now exact (case-insensitive) instead of a substring match. Before,
   "DNA Barcode ITS" could pick up the value of "DNA Barcode ITS #2" or
   "Sequence Variant A (DNA Barcode ITS)" on the same observation.

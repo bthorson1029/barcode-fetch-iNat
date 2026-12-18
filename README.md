@@ -9,12 +9,12 @@ Fetch **DNA barcode** sequences (ITS, LSU, TEF1, RPB1, RPB2, COI, rbcL, and more
 [NCBI GenBank](https://www.ncbi.nlm.nih.gov/genbank/), and write them, combined, to FASTA
 files.
 
-Given an iNaturalist taxon ID, the script:
+Given one or more iNaturalist taxon IDs, the script:
 
-1. finds every iNaturalist observation of that taxon with a barcode observation field filled in,
-2. finds every GenBank record for the matching NCBI taxon that is annotated with that locus,
+1. finds every iNaturalist observation of each taxon with a barcode observation field filled in,
+2. finds every GenBank record for each matching NCBI taxon that is annotated with that locus,
 3. drops GenBank records that are copies of an iNaturalist observation already fetched, and
-4. writes one FASTA file per locus, ready for alignment, BLAST, or phylogenetic work.
+4. writes one FASTA file per locus, with all taxa and sources combined, ready for alignment, BLAST, or phylogenetic work.
 
 ## What is ITS?
 
@@ -68,6 +68,12 @@ python fetch_barcodes.py --taxon-id 48715 --locus LSU
 python fetch_barcodes.py --taxon-id 48715 --locus ITS LSU TEF1 RPB2
 ```
 
+Combine several taxa into the same file by listing their IDs:
+
+```bash
+python fetch_barcodes.py --taxon-id 48715 1678285
+```
+
 Fetch from only one source:
 
 ```bash
@@ -80,7 +86,7 @@ python fetch_barcodes.py --taxon-id 48715 --source genbank
 
 Because a taxon ID matches everything beneath it, pointing the tool at a genus (or higher)
 pulls barcodes for the whole clade in one pass. For large clades, GenBank can hold far more
-records than the default download cap of 5,000 per locus; raise it with `--genbank-max`.
+records than the default download cap of 5,000 per taxon and locus; raise it with `--genbank-max`.
 
 ### Loci
 
@@ -112,14 +118,14 @@ python fetch_barcodes.py --taxon-id 48715 --field-name "DNA Barcode ITS #2" --fi
 
 | Flag | Required | Default | Description |
 | --- | --- | --- | --- |
-| `--taxon-id` | **yes** | — | iNaturalist numeric taxon ID, from the taxon page URL. |
+| `--taxon-id` | **yes** | — | One or more iNaturalist numeric taxon IDs, from the taxon page URL. Several taxa are combined into the same file. |
 | `--locus` | no | `ITS` | One or more built-in loci (see above). |
 | `--source` | no | `inat genbank` | Fetch from `inat`, `genbank`, or both. |
-| `--output` | no | `<binomial>_<taxon_id>_<locus>.fasta` | Output FASTA filename, single locus only. Only the filename is used; see the note below. |
+| `--output` | no | see [Output](#output) | Output FASTA filename, single locus only. Only the filename is used; see the note below. |
 | `--field-name` | no | — | Exact name of any other iNaturalist observation field to fetch instead of `--locus`. |
 | `--field-id` | no | — | Numeric ID of the `--field-name` field, for exact matching. |
-| `--ncbi-taxid` | no | looked up | NCBI taxonomy ID to search GenBank with; see below. |
-| `--genbank-max` | no | `5000` | Maximum GenBank records to download per locus. |
+| `--ncbi-taxid` | no | looked up | NCBI taxonomy ID to search GenBank with, one per `--taxon-id` in the same order, or `auto` to look one up; see below. |
+| `--genbank-max` | no | `5000` | Maximum GenBank records to download per taxon and locus. |
 | `--ncbi-api-key` | no | `$NCBI_API_KEY` | [NCBI API key](https://support.nlm.nih.gov/kbArticle/?pn=KA-05317), for faster GenBank downloads. |
 | `--ncbi-email` | no | `$NCBI_EMAIL` | Contact email that NCBI asks API users to send. |
 | `--list-loci` | no | — | Print the built-in loci and exit. |
@@ -131,7 +137,9 @@ python fetch_barcodes.py --taxon-id 48715 --field-name "DNA Barcode ITS #2" --fi
   (*Bacillus* is both a bacterium and a stick insect), the one whose lineage best matches the
   iNaturalist lineage is used. Provisional iNaturalist names such as
   *Amanita sp. 'pallidorubescens'* are usually not in NCBI, so GenBank is skipped with a
-  message. Pass `--ncbi-taxid` to choose the NCBI taxon yourself, for example the genus.
+  message. Pass `--ncbi-taxid` to choose the NCBI taxon yourself, for example the genus. With
+  several taxa, give one value per taxon in the same order, using `auto` for the ones to look
+  up: `--taxon-id 48715 1678285 --ncbi-taxid auto 41955`.
 - **Locus.** Records are searched by gene and product names, then each record's feature table
   is checked. Only records with a feature annotated as the locus are kept, and **each sequence
   is trimmed to that feature**: a record covering ITS1-5.8S-ITS2-LSU gives its ITS region to
@@ -163,8 +171,12 @@ python fetch_barcodes.py --taxon-id 48715 --field-name "DNA Barcode ITS #2" --fi
 ## Output
 
 Each locus is written to its own file, `iNat-barcodes/<binomial>_<taxon_id>_<locus>.fasta`
-(for example `Amanita_muscaria_48715_LSU.fasta`). A custom `--field-name` uses the field name as
-the locus part of the filename. Within a file, iNaturalist records come first, then GenBank
+(for example `Amanita_muscaria_48715_LSU.fasta`). Several taxa share one file named after their
+IDs, `combined_<taxon_id>_<taxon_id>_<locus>.fasta`; lists of more than five IDs are shortened
+to a count and a short hash, so use `--output` if you want a readable name. If the taxa overlap
+(a genus and one of its species), each record is still written only once.
+
+A custom `--field-name` uses the field name as the locus part of the filename. Within a file, iNaturalist records come first, then GenBank
 records, each as one header line followed by one sequence line, with a blank line between
 records. All whitespace in headers is collapsed to underscores:
 

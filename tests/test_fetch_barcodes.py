@@ -1,8 +1,12 @@
 """Offline tests for the GenBank parsing and merging logic. No network access."""
 
+import contextlib
+import io
 import os
 import sys
+import tempfile
 import unittest
+import unittest.mock
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -153,6 +157,51 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(duplicates, 1)
         self.assertEqual([r.seq_id for r in records], ["iNat111111", "OR000002.1", "OR000003.1"])
         self.assertEqual(records[0].header(), ">iNat111111_OR000001.1_Amanita_x_Ohio")
+
+
+class MultipleTaxaTests(unittest.TestCase):
+    def test_filenames(self):
+        a, b = fb.Taxon(48715, "Amanita muscaria"), fb.Taxon(123, "Amanita x")
+        self.assertEqual(fb.default_filename([a], ITS), "Amanita_muscaria_48715_ITS.fasta")
+        self.assertEqual(fb.default_filename([fb.Taxon(5)], ITS), "taxon_5_ITS.fasta")
+        self.assertEqual(fb.default_filename([a, b], ITS), "combined_123_48715_ITS.fasta")
+        self.assertEqual(fb.default_filename([a, b], ITS), fb.default_filename([b, a], ITS))
+
+    def test_long_lists_get_short_distinct_filenames(self):
+        first = fb.default_filename([fb.Taxon(i) for i in range(1, 51)], ITS)
+        second = fb.default_filename([fb.Taxon(i) for i in range(2, 52)], ITS)
+        self.assertTrue(first.startswith("combined_50taxa_"))
+        self.assertLess(len(first), 50)
+        self.assertNotEqual(first, second)
+
+    def test_overlapping_taxa_are_combined_without_repeats(self):
+        def rec(seq_id, refs=()):
+            return fb.FastaRecord(seq_id, "Amanita x", "Ohio", "ACGT", inat_refs=set(refs))
+
+        inat = {1: ["iNat111111"], 2: ["iNat111111", "iNat222222"]}
+        # AA1 sits under taxon 1 in GenBank but cites an observation of taxon 2.
+        genbank = {10: [("AA1", [222222])], 20: [("AA1", [222222]), ("AA2", [])]}
+        taxa = [fb.Taxon(1, "a", 10), fb.Taxon(2, "b", 20), fb.Taxon(3, "c", 20)]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            unittest.mock.patch.object(fb, "REQUEST_DELAY", 0),
+            unittest.mock.patch.object(
+                fb, "inat_records", lambda t, _: [rec(i) for i in inat.get(t, [])]),
+            unittest.mock.patch.object(
+                fb, "genbank_records", lambda _n, t, _l, _m: [rec(*g) for g in genbank[t]]),
+        ):
+            path = os.path.join(tmp, "out.fasta")
+            result = fb.fetch_locus(taxa, ITS, path, ["inat", "genbank"], None, 100)
+            with open(path, encoding="utf-8") as fh:
+                headers = [line.strip() for line in fh if line.startswith(">")]
+        self.assertEqual(headers, [
+            ">iNat111111_Amanita_x_Ohio",
+            ">iNat222222_AA1_Amanita_x_Ohio",
+            ">AA2_Amanita_x_Ohio",
+        ])
+        self.assertEqual((result.inat, result.genbank, result.duplicates), (2, 2, 1))
+        self.assertIn("No ITS sequences found for: c (3)", out.getvalue())
 
 
 if __name__ == "__main__":
