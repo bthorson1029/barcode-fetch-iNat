@@ -181,7 +181,7 @@ class MultipleTaxaTests(unittest.TestCase):
         inat = {1: ["iNat111111"], 2: ["iNat111111", "iNat222222"]}
         # AA1 sits under taxon 1 in GenBank but cites an observation of taxon 2.
         genbank = {10: [("AA1", [222222])], 20: [("AA1", [222222]), ("AA2", [])]}
-        taxa = [fb.Taxon(1, "a", 10), fb.Taxon(2, "b", 20), fb.Taxon(3, "c", 20)]
+        taxa = [fb.Taxon(1, "a", [10]), fb.Taxon(2, "b", [20]), fb.Taxon(3, "c", [20])]
         with (
             tempfile.TemporaryDirectory() as tmp,
             contextlib.redirect_stdout(io.StringIO()) as out,
@@ -189,7 +189,7 @@ class MultipleTaxaTests(unittest.TestCase):
             unittest.mock.patch.object(
                 fb, "inat_records", lambda t, _: [rec(i) for i in inat.get(t, [])]),
             unittest.mock.patch.object(
-                fb, "genbank_records", lambda _n, t, _l, _m: [rec(*g) for g in genbank[t]]),
+                fb, "genbank_records", lambda _n, t, _l, _m: [rec(*g) for g in genbank[t[0]]]),
         ):
             path = os.path.join(tmp, "out.fasta")
             result = fb.fetch_locus(taxa, ITS, path, ["inat", "genbank"], None, 100)
@@ -202,6 +202,47 @@ class MultipleTaxaTests(unittest.TestCase):
         ])
         self.assertEqual((result.inat, result.genbank, result.duplicates), (2, 2, 1))
         self.assertIn("No ITS sequences found for: c (3)", out.getvalue())
+
+
+class GenbankTaxaTests(unittest.TestCase):
+    """Which NCBI taxa are searched for an iNaturalist taxon of each rank."""
+
+    # Section Amanita shares its name with the genus, as NCBI knows it.
+    NCBI = {"Amanita": 41955, "Amanita muscaria": 41956, "Amanita regalis": 5}
+    SPECIES = ["Amanita muscaria", "Amanita regalis", "Amanita nova"]
+
+    def resolve(self, name, rank, level):
+        taxon = fb.Taxon(1, name)
+        species = {n: i for n, i in self.NCBI.items() if n in self.SPECIES}
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            unittest.mock.patch.object(fb, "REQUEST_DELAY", 0),
+            unittest.mock.patch.object(
+                fb, "resolve_ncbi_taxid", lambda _n, n, _l: (self.NCBI.get(n), n)),
+            unittest.mock.patch.object(fb, "fetch_species_names", lambda _t: self.SPECIES),
+            unittest.mock.patch.object(fb, "resolve_species_taxids", lambda _n, _s: species),
+        ):
+            fb.resolve_genbank_taxa(taxon, fb.InatTaxon(name, [], rank, level), None)
+        return taxon.ncbi_taxids, out.getvalue()
+
+    def test_section_uses_member_species_not_the_genus_of_the_same_name(self):
+        taxids, out = self.resolve("Amanita", "section", 13)
+        self.assertEqual(taxids, [5, 41956])
+        self.assertIn("2 of 3", out)
+        self.assertIn("iNaturalist only: Amanita nova", out)
+
+    def test_complex_uses_member_species_not_just_its_namesake(self):
+        self.assertEqual(self.resolve("Amanita muscaria", "complex", 11)[0], [5, 41956])
+
+    def test_genus_and_species_are_searched_directly(self):
+        self.assertEqual(self.resolve("Amanita", "genus", 20)[0], [41955])
+        self.assertEqual(self.resolve("Amanita muscaria", "species", 10)[0], [41956])
+
+    def test_higher_rank_missing_from_ncbi_falls_back_to_species(self):
+        self.assertEqual(self.resolve("Amaniteae", "tribe", 25)[0], [5, 41956])
+
+    def test_species_missing_from_ncbi_is_not_expanded(self):
+        self.assertEqual(self.resolve("Amanita nova", "species", 10)[0], [])
 
 
 if __name__ == "__main__":

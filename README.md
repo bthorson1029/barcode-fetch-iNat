@@ -132,7 +132,14 @@ python fetch_barcodes.py --taxon-id 48715 --field-name "DNA Barcode ITS #2" --fi
 
 ## How GenBank records are chosen
 
-- **Taxon.** The iNaturalist taxon's scientific name is looked up in the
+- **Sections, species complexes, and similar ranks.** NCBI mostly lacks the ranks between species
+  and genus, and the names can mislead: section *Amanita* has the same name as its genus. So for
+  a complex, subsection, section, or subgenus, the tool takes the list of species iNaturalist
+  places in it and searches GenBank for each of them. The same happens for a higher rank that
+  NCBI doesn't have. Species that aren't in NCBI are listed in the output. GenBank records
+  identified only to genus ("*Amanita* sp.") can't be assigned to a section, so they aren't
+  included.
+- **Other taxa.** The iNaturalist taxon's scientific name is looked up in the
   [NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/taxonomy). If the name belongs to several taxa
   (*Bacillus* is both a bacterium and a stick insect), the one whose lineage best matches the
   iNaturalist lineage is used. Provisional iNaturalist names such as

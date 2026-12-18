@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Sections, species complexes, and other ranks between species and genus now include GenBank
+  records, found through the species that iNaturalist places in them. Before, GenBank was
+  skipped for most of them. Where the name matched another NCBI taxon the wrong records were
+  fetched: section *Amanita* gave the whole genus, and the *Trametes versicolor* complex gave
+  only that species. The same species-by-species search is used for higher ranks NCBI lacks.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

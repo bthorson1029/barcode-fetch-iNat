@@ -7,9 +7,10 @@ GenBank and writes them, combined, to one FASTA file per locus (ITS by default).
 
 - iNaturalist: every observation of the taxon with the locus's barcode
   observation field filled in.
-- GenBank: every nucleotide record for the matching NCBI taxon that is
-  annotated with the locus. Only the annotated locus region is kept, so a
-  record that also covers neighbouring genes is trimmed to the locus.
+- GenBank: every nucleotide record for the matching NCBI taxon (or, for a
+  section or species complex, its member species) that is annotated with the
+  locus. Only the annotated locus region is kept, so a record that also covers
+  neighbouring genes is trimmed to the locus.
 
 A GenBank record that cites an iNaturalist observation already in the output
 is treated as a duplicate: the iNaturalist record is kept and the GenBank
@@ -54,6 +55,15 @@ NCBI_TOOL           = "barcode-fetch-iNat"
 NCBI_BATCH          = 200      # GenBank records per efetch request
 NCBI_MAX_RECORD_LEN = 10000    # skip longer records (genomes, contigs)
 DEFAULT_GENBANK_MAX = 5000     # default cap on GenBank records per taxon and locus
+
+# iNaturalist rank levels. Ranks strictly between species and genus (species
+# complex, subsection, section, subgenus) are rarely in the NCBI taxonomy, and
+# often share their name with a different taxon there: section Amanita with the
+# genus, or the Trametes versicolor complex with the species.
+SPECIES_LEVEL = 10
+GENUS_LEVEL   = 20
+NCBI_NAMES_PER_SEARCH = 200    # species names per NCBI taxonomy search
+MAX_SPECIES           = 5000   # largest taxon to search species by species
 
 MAX_IDS_IN_FILENAME = 5        # longer taxon lists are shortened to a count and hash
 
@@ -341,12 +351,18 @@ def print_loci() -> None:
 # HTTP
 # ---------------------------------------------------------------------------
 
-def http_get(url: str, params: dict, retries: int = 4) -> requests.Response:
-    """GET with retries on rate limiting (429), server errors and dropped connections."""
+def http_get(
+    url: str, params: dict, retries: int = 4, method: str = "GET",
+) -> requests.Response:
+    """
+    Request with retries on rate limiting (429), server errors and dropped
+    connections. With method="POST" the parameters are sent as form data.
+    """
+    body = {"data": params} if method == "POST" else {"params": params}
     for attempt in range(retries + 1):
         try:
-            resp = requests.get(
-                url, params=params, timeout=60, headers={"User-Agent": NCBI_TOOL},
+            resp = requests.request(
+                method, url, timeout=60, headers={"User-Agent": NCBI_TOOL}, **body,
             )
         except (requests.ConnectionError, requests.Timeout):
             if attempt == retries:
@@ -424,18 +440,48 @@ def fetch_observations(taxon_id: int, field_name: str) -> list[dict]:
     return all_observations
 
 
-def fetch_taxon(taxon_id: int) -> tuple[str | None, list[str]]:
-    """
-    Return the scientific name of an iNaturalist taxon and the names of its
-    ancestors, or (None, []) if it cannot be resolved.
-    """
+class InatTaxon(NamedTuple):
+    name:       str
+    lineage:    list[str]        # names of the ancestors
+    rank:       str = "species"
+    rank_level: float = SPECIES_LEVEL
+
+    def between_species_and_genus(self) -> bool:
+        return SPECIES_LEVEL < self.rank_level < GENUS_LEVEL
+
+
+def fetch_taxon(taxon_id: int) -> InatTaxon | None:
+    """Return an iNaturalist taxon, or None if there is no such ID."""
     results = http_get(f"{BASE_URL}/taxa/{taxon_id}", {}).json().get("results", [])
     if not results:
-        return None, []
+        return None
     taxon = results[0]
-    name = (taxon.get("name") or "").strip() or None
-    ancestors = [a.get("name") for a in taxon.get("ancestors", []) if a.get("name")]
-    return name, ancestors
+    return InatTaxon(
+        name=taxon["name"].strip(),
+        lineage=[a["name"] for a in taxon.get("ancestors", []) if a.get("name")],
+        rank=taxon.get("rank") or "unranked",
+        rank_level=taxon.get("rank_level") or 0,
+    )
+
+
+def fetch_species_names(taxon_id: int) -> list[str]:
+    """Return the names of every active species iNaturalist places under a taxon."""
+    names: list[str] = []
+    page = 1
+    while True:
+        data = http_get(f"{BASE_URL}/taxa", {
+            "taxon_id": taxon_id, "rank": "species", "is_active": "true",
+            "per_page": PER_PAGE, "page": page, "order_by": "id", "order": "asc",
+        }).json()
+        total = data.get("total_results", 0)
+        if total > MAX_SPECIES:
+            raise ValueError(f"{total} species are too many to look up one by one")
+        results = data.get("results", [])
+        names.extend(t["name"].strip() for t in results if t.get("name"))
+        if not results or page * PER_PAGE >= total:
+            return list(dict.fromkeys(names))
+        page += 1
+        time.sleep(REQUEST_DELAY)
 
 
 def extract_barcode(observation: dict, field_id: int | None, field_name: str) -> str | None:
@@ -511,7 +557,10 @@ class Ncbi:
         if wait > 0:
             time.sleep(wait)
         try:
-            return http_get(f"{NCBI_URL}/{endpoint}", {**self.base_params, **params})
+            # POST, because a search for every species in a section is too long for a URL.
+            return http_get(
+                f"{NCBI_URL}/{endpoint}", {**self.base_params, **params}, method="POST",
+            )
         finally:
             self._last = time.monotonic()
 
@@ -547,6 +596,27 @@ def resolve_ncbi_taxid(
         return int(scored[0][1]), f"{name} (NCBI taxid {scored[0][1]})"
     candidates = "; ".join(f"{taxid} ({lineage[-60:]})" for _, taxid, lineage in scored)
     return None, f"{name!r} matches several NCBI taxa: {candidates}"
+
+
+def resolve_species_taxids(ncbi: Ncbi, names: list[str]) -> dict[str, int]:
+    """
+    Look up many species names in the NCBI taxonomy at once. Returns the NCBI
+    taxonomy ID of each name that was found.
+    """
+    found: dict[str, int] = {}
+    wanted = {name.lower(): name for name in names}
+    for start in range(0, len(names), NCBI_NAMES_PER_SEARCH):
+        batch = names[start:start + NCBI_NAMES_PER_SEARCH]
+        term = " OR ".join(f'"{name}"[Scientific Name]' for name in batch)
+        ids = ncbi.search("taxonomy", term, retmax=10 * len(batch)).get("idlist", [])
+        if not ids:
+            continue
+        root = ET.fromstring(ncbi.get("efetch.fcgi", db="taxonomy", id=",".join(ids)).content)
+        for taxon in root.findall("Taxon"):
+            name = wanted.get((taxon.findtext("ScientificName") or "").lower())
+            if name:
+                found[name] = int(taxon.findtext("TaxId"))
+    return found
 
 
 def _qualifiers(feature: ET.Element) -> dict[str, list[str]]:
@@ -633,10 +703,13 @@ def parse_gbseq(gbseq: ET.Element, locus: Locus) -> FastaRecord | None:
     )
 
 
-def genbank_records(ncbi: Ncbi, taxid: int, locus: Locus, limit: int) -> list[FastaRecord]:
+def genbank_records(
+    ncbi: Ncbi, taxids: list[int], locus: Locus, limit: int,
+) -> list[FastaRecord]:
     """Fetch a locus from GenBank as FASTA records, trimmed to the locus region."""
+    organisms = _any(*(f"txid{taxid}[Organism:exp]" for taxid in taxids))
     term = (
-        f"txid{taxid}[Organism:exp] AND {locus.genbank_term} "
+        f"{organisms} AND {locus.genbank_term} "
         f"AND 1:{NCBI_MAX_RECORD_LEN}[SLEN]"
     )
     result = ncbi.search("nucleotide", term, usehistory="y", retmax=0)
@@ -725,7 +798,7 @@ def sanitize_for_filename(name: str) -> str:
 class Taxon:
     inat_id:     int
     name:        str | None = None
-    ncbi_taxid:  int | None = None
+    ncbi_taxids: list[int] = field(default_factory=list)
     exists:      bool = True    # False once iNaturalist says there is no such ID
 
     def label(self) -> str:
@@ -742,22 +815,55 @@ class LocusResult:
     written:    int = 0
 
 
+def resolve_genbank_taxa(taxon: Taxon, info: InatTaxon, ncbi: Ncbi) -> str:
+    """
+    Set the NCBI taxa to search for an iNaturalist taxon. Sections, species
+    complexes and other ranks between species and genus are searched through the
+    species that iNaturalist places in them, as is any higher rank that NCBI
+    doesn't have. Returns a description, or the reason if nothing was found.
+    """
+    text = ""
+    if not info.between_species_and_genus():
+        print("  Resolving NCBI taxon ...", end=" ", flush=True)
+        taxid, text = resolve_ncbi_taxid(ncbi, info.name, info.lineage)
+        print(text if taxid else "not found.")
+        if taxid:
+            taxon.ncbi_taxids = [taxid]
+            return text
+        if info.rank_level < GENUS_LEVEL:
+            return text
+
+    print(f"  Looking up the species in this {info.rank} at NCBI ...", end=" ", flush=True)
+    time.sleep(REQUEST_DELAY)
+    names = fetch_species_names(taxon.inat_id)
+    found = resolve_species_taxids(ncbi, names)
+    taxon.ncbi_taxids = sorted(set(found.values()))
+    text = f"{len(found)} of {len(names)} iNaturalist species are in the NCBI taxonomy"
+    print(f"{text}.")
+    missing = [name for name in names if name not in found]
+    if found and missing:
+        print(f"  Not in NCBI, so iNaturalist only: {', '.join(missing)}")
+    return text
+
+
 def resolve_taxon(
     inat_id: int, ncbi: Ncbi, use_genbank: bool, ncbi_taxid: int | None = None,
 ) -> Taxon:
     """Look up a taxon's name and, if GenBank is used, its NCBI taxonomy ID."""
-    taxon = Taxon(inat_id, ncbi_taxid=ncbi_taxid)
-    lineage: list[str] = []
+    taxon = Taxon(inat_id, ncbi_taxids=[] if ncbi_taxid is None else [ncbi_taxid])
+    info = None
     print(f"Resolving taxon {inat_id} ...", end=" ", flush=True)
     try:
-        taxon.name, lineage = fetch_taxon(inat_id)
+        info = fetch_taxon(inat_id)
     except requests.RequestException as exc:
         print(f"could not resolve ({exc}).")
     else:
-        print(taxon.name or "not found.")
-        if not taxon.name:
+        if info is None:
+            print("not found.")
             taxon.exists = False
             return taxon
+        taxon.name = info.name
+        print(f"{info.rank} {info.name}")
 
     if not use_genbank:
         return taxon
@@ -765,16 +871,15 @@ def resolve_taxon(
         print(f"  Using NCBI taxid {ncbi_taxid} (from --ncbi-taxid).")
         return taxon
 
-    if taxon.name:
-        print("  Resolving NCBI taxon ...", end=" ", flush=True)
+    if info:
         try:
-            taxon.ncbi_taxid, text = resolve_ncbi_taxid(ncbi, taxon.name, lineage)
-        except (requests.RequestException, ET.ParseError, KeyError) as exc:
+            text = resolve_genbank_taxa(taxon, info, ncbi)
+        except (requests.RequestException, ET.ParseError, KeyError, ValueError) as exc:
             text = f"lookup failed ({exc})"
-        print(text if taxon.ncbi_taxid else "not found.")
+            print(text)
     else:
         text = "the iNaturalist taxon name is unknown"
-    if taxon.ncbi_taxid is None:
+    if not taxon.ncbi_taxids:
         print(
             f"  GenBank will be skipped for this taxon: {text}.\n"
             "  Find the taxon at https://www.ncbi.nlm.nih.gov/taxonomy and pass\n"
@@ -846,13 +951,14 @@ def fetch_locus(
             print("\nGenBank:")
             if not locus.genbank_term:
                 print("  Skipped: custom --field-name fields are fetched from iNaturalist only.")
-            elif taxon.ncbi_taxid is None:
+            elif not taxon.ncbi_taxids:
                 print("  Skipped: no NCBI taxon (see above).")
-            elif taxon.ncbi_taxid in searched_taxids:
-                print(f"  Skipped: NCBI taxid {taxon.ncbi_taxid} was already searched.")
+            elif searched_taxids.issuperset(taxon.ncbi_taxids):
+                print("  Skipped: already searched for an earlier taxon.")
             else:
-                searched_taxids.add(taxon.ncbi_taxid)
-                records = genbank_records(ncbi, taxon.ncbi_taxid, locus, genbank_max)
+                taxids = [t for t in taxon.ncbi_taxids if t not in searched_taxids]
+                searched_taxids.update(taxids)
+                records = genbank_records(ncbi, taxids, locus, genbank_max)
                 found += len(records)
                 repeats = len(records) - add_new(genbank, records)
                 if repeats:
