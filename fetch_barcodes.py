@@ -445,14 +445,25 @@ class InatTaxon(NamedTuple):
     lineage:    list[str]        # names of the ancestors
     rank:       str = "species"
     rank_level: float = SPECIES_LEVEL
+    synonyms:   list[str] = []   # other scientific names iNaturalist lists
 
     def between_species_and_genus(self) -> bool:
         return SPECIES_LEVEL < self.rank_level < GENUS_LEVEL
 
 
+def scientific_synonyms(taxon: dict) -> list[str]:
+    """The other scientific names iNaturalist lists for a taxon (needs all_names=true)."""
+    names = [
+        (n.get("name") or "").strip() for n in taxon.get("names") or []
+        if n.get("lexicon") == "scientific-names"
+    ]
+    # A one-word name is a genus or higher, never another name for a species.
+    return [n for n in dict.fromkeys(names) if " " in n and n != taxon.get("name")]
+
+
 def fetch_taxon(taxon_id: int) -> InatTaxon | None:
     """Return an iNaturalist taxon, or None if there is no such ID."""
-    results = http_get(f"{BASE_URL}/taxa/{taxon_id}", {}).json().get("results", [])
+    results = http_get(f"{BASE_URL}/taxa/{taxon_id}", {"all_names": "true"}).json().get("results", [])
     if not results:
         return None
     taxon = results[0]
@@ -461,27 +472,42 @@ def fetch_taxon(taxon_id: int) -> InatTaxon | None:
         lineage=[a["name"] for a in taxon.get("ancestors", []) if a.get("name")],
         rank=taxon.get("rank") or "unranked",
         rank_level=taxon.get("rank_level") or 0,
+        synonyms=scientific_synonyms(taxon),
     )
 
 
-def fetch_species_names(taxon_id: int) -> list[str]:
-    """Return the names of every active species iNaturalist places under a taxon."""
-    names: list[str] = []
+def fetch_species(taxon_id: int) -> dict[str, list[str]]:
+    """
+    Return every active species iNaturalist places under a taxon, as a dict of
+    its name to its other scientific names.
+    """
+    species: dict[str, list[str]] = {}
     page = 1
     while True:
         data = http_get(f"{BASE_URL}/taxa", {
             "taxon_id": taxon_id, "rank": "species", "is_active": "true",
+            "all_names": "true",
             "per_page": PER_PAGE, "page": page, "order_by": "id", "order": "asc",
         }).json()
         total = data.get("total_results", 0)
         if total > MAX_SPECIES:
             raise ValueError(f"{total} species are too many to look up one by one")
         results = data.get("results", [])
-        names.extend(t["name"].strip() for t in results if t.get("name"))
+        for taxon in results:
+            species[taxon["name"].strip()] = scientific_synonyms(taxon)
         if not results or page * PER_PAGE >= total:
-            return list(dict.fromkeys(names))
+            return species
         page += 1
         time.sleep(REQUEST_DELAY)
+
+
+def is_active_species(name: str) -> bool:
+    """Whether iNaturalist currently recognizes a species with exactly this name."""
+    time.sleep(REQUEST_DELAY)
+    results = http_get(f"{BASE_URL}/taxa", {
+        "q": name, "rank": "species", "is_active": "true", "per_page": 30,
+    }).json().get("results", [])
+    return any((t.get("name") or "").lower() == name.lower() for t in results)
 
 
 def extract_barcode(observation: dict, field_id: int | None, field_name: str) -> str | None:
@@ -617,6 +643,73 @@ def resolve_species_taxids(ncbi: Ncbi, names: list[str]) -> dict[str, int]:
             if name:
                 found[name] = int(taxon.findtext("TaxId"))
     return found
+
+
+def _other_names(taxon: ET.Element) -> set[str]:
+    """
+    The names, in lower case, that NCBI treats as equal to a taxon's scientific
+    name. Leaves out common names and "includes" names (parts of the taxon).
+    """
+    other = taxon.find("OtherNames")
+    if other is None:
+        return set()
+    names = [
+        e.text for e in other
+        if e.tag in ("Synonym", "GenbankSynonym", "EquivalentName", "Misspelling")
+    ] + [
+        e.findtext("DispName") for e in other.findall("Name")
+        if e.findtext("ClassCDE") in ("unpublished name", "misspelling")
+    ]
+    return {n.strip().lower() for n in names if n}
+
+
+def resolve_synonyms(
+    ncbi: Ncbi, species: dict[str, list[str]], group: set[str],
+) -> tuple[dict[str, dict[int, str]], dict[str, str]]:
+    """
+    Find species that NCBI doesn't have under their iNaturalist name by the
+    other names that either side lists for them. `species` maps each name to its
+    iNaturalist synonyms; `group` holds all species names in the requested taxon.
+
+    When the NCBI name is itself a current iNaturalist species, NCBI has merged
+    two species that iNaturalist keeps apart. Its records could belong to either,
+    so it is not used. Returns ({species: {taxid: NCBI name}}, {species: NCBI
+    name of the merged species}).
+    """
+    wanted: dict[str, set[str]] = {}
+    for name, synonyms in species.items():
+        for alias in (name, *synonyms):
+            wanted.setdefault(alias.lower(), set()).add(name)
+
+    found: dict[str, dict[int, str]] = {}
+    merged: dict[str, str] = {}
+    current = {name.lower(): True for name in group}
+    aliases = list(wanted)
+    for start in range(0, len(aliases), NCBI_NAMES_PER_SEARCH):
+        batch = aliases[start:start + NCBI_NAMES_PER_SEARCH]
+        term = " OR ".join(f'"{alias}"[All Names]' for alias in batch)
+        ids = ncbi.search("taxonomy", term, retmax=10 * len(batch)).get("idlist", [])
+        if not ids:
+            continue
+        root = ET.fromstring(ncbi.get("efetch.fcgi", db="taxonomy", id=",".join(ids)).content)
+        for taxon in root.findall("Taxon"):
+            ncbi_name = (taxon.findtext("ScientificName") or "").strip()
+            key = ncbi_name.lower()
+            matches = set().union(
+                *(wanted.get(n, set()) for n in _other_names(taxon) | {key})
+            )
+            if not matches:
+                continue
+            if key not in current:
+                current[key] = is_active_species(ncbi_name)
+            for name in matches:
+                if key == name.lower():
+                    continue    # an ambiguous exact name, not a synonym
+                if current[key]:
+                    merged[name] = ncbi_name
+                else:
+                    found.setdefault(name, {})[int(taxon.findtext("TaxId"))] = ncbi_name
+    return found, {name: other for name, other in merged.items() if name not in found}
 
 
 def _qualifiers(feature: ET.Element) -> dict[str, list[str]]:
@@ -799,6 +892,8 @@ class Taxon:
     inat_id:     int
     name:        str | None = None
     ncbi_taxids: list[int] = field(default_factory=list)
+    # NCBI name (lower case) -> iNaturalist name, for species matched by synonym.
+    renames:     dict[str, str] = field(default_factory=dict)
     exists:      bool = True    # False once iNaturalist says there is no such ID
 
     def label(self) -> str:
@@ -815,12 +910,38 @@ class LocusResult:
     written:    int = 0
 
 
+def inat_names(found: dict[str, dict[int, str]]) -> dict[str, str]:
+    """
+    Map each NCBI name to the iNaturalist name it was matched to. NCBI names
+    matched to several iNaturalist species are left out, as either could apply.
+    """
+    names: dict[str, set[str]] = {}
+    for inat_name, matches in found.items():
+        for ncbi_name in matches.values():
+            names.setdefault(ncbi_name.lower(), set()).add(inat_name)
+    return {ncbi: next(iter(inat)) for ncbi, inat in names.items() if len(inat) == 1}
+
+
+def print_synonyms(found: dict[str, dict[int, str]], merged: dict[str, str]) -> None:
+    """Report species matched under another name, and those deliberately not matched."""
+    if found:
+        pairs = (f"{name} = {' + '.join(ncbi.values())}" for name, ncbi in found.items())
+        print(f"  Matched under another name at NCBI: {', '.join(pairs)}")
+    if merged:
+        pairs = (f"{name} (in {other})" for name, other in merged.items())
+        print(
+            "  NCBI files these under a species that iNaturalist keeps separate, so "
+            f"that species was not used for them: {', '.join(pairs)}"
+        )
+
+
 def resolve_genbank_taxa(taxon: Taxon, info: InatTaxon, ncbi: Ncbi) -> str:
     """
     Set the NCBI taxa to search for an iNaturalist taxon. Sections, species
     complexes and other ranks between species and genus are searched through the
     species that iNaturalist places in them, as is any higher rank that NCBI
-    doesn't have. Returns a description, or the reason if nothing was found.
+    doesn't have. Species are matched by synonyms if their name isn't in NCBI.
+    Returns a description, or the reason if nothing was found.
     """
     text = ""
     if not info.between_species_and_genus():
@@ -830,18 +951,33 @@ def resolve_genbank_taxa(taxon: Taxon, info: InatTaxon, ncbi: Ncbi) -> str:
         if taxid:
             taxon.ncbi_taxids = [taxid]
             return text
+        if info.rank_level == SPECIES_LEVEL:
+            found, merged = resolve_synonyms(ncbi, {info.name: info.synonyms}, {info.name})
+            print_synonyms(found, merged)
+            taxon.ncbi_taxids = sorted(found.get(info.name, {}))
+            taxon.renames = inat_names(found)
+            return text
         if info.rank_level < GENUS_LEVEL:
             return text
 
     print(f"  Looking up the species in this {info.rank} at NCBI ...", end=" ", flush=True)
     time.sleep(REQUEST_DELAY)
-    names = fetch_species_names(taxon.inat_id)
-    found = resolve_species_taxids(ncbi, names)
-    taxon.ncbi_taxids = sorted(set(found.values()))
-    text = f"{len(found)} of {len(names)} iNaturalist species are in the NCBI taxonomy"
+    species = fetch_species(taxon.inat_id)
+    exact = resolve_species_taxids(ncbi, list(species))
+    unmatched = {name: syns for name, syns in species.items() if name not in exact}
+    renamed, merged = resolve_synonyms(ncbi, unmatched, set(species))
+    taxon.ncbi_taxids = sorted(
+        set(exact.values()).union(*(taxids for taxids in renamed.values()))
+    )
+    taxon.renames = inat_names(renamed)
+    text = (
+        f"{len(exact) + len(renamed)} of {len(species)} iNaturalist species "
+        "are in the NCBI taxonomy"
+    )
     print(f"{text}.")
-    missing = [name for name in names if name not in found]
-    if found and missing:
+    print_synonyms(renamed, merged)
+    missing = [name for name in unmatched if name not in renamed and name not in merged]
+    if taxon.ncbi_taxids and missing:
         print(f"  Not in NCBI, so iNaturalist only: {', '.join(missing)}")
     return text
 
@@ -959,6 +1095,8 @@ def fetch_locus(
                 taxids = [t for t in taxon.ncbi_taxids if t not in searched_taxids]
                 searched_taxids.update(taxids)
                 records = genbank_records(ncbi, taxids, locus, genbank_max)
+                for record in records:
+                    record.name = taxon.renames.get(record.name.lower(), record.name)
                 found += len(records)
                 repeats = len(records) - add_new(genbank, records)
                 if repeats:

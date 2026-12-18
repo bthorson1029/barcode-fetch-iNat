@@ -139,6 +139,11 @@ python fetch_barcodes.py --taxon-id 48715 --field-name "DNA Barcode ITS #2" --fi
   NCBI doesn't have. Species that aren't in NCBI are listed in the output. GenBank records
   identified only to genus ("*Amanita* sp.") can't be assigned to a section, so they aren't
   included.
+- **Different names for the same species.** If a species isn't in NCBI under its iNaturalist
+  name, the synonyms listed by both iNaturalist and NCBI are tried, and any match is printed
+  (*Phellinus everhartii* is *Meganotus everhartii* at NCBI). The FASTA header uses the
+  iNaturalist name, with the GenBank accession to trace the original record. If NCBI files the species under another species that iNaturalist keeps separate,
+  that match is reported but not used, because the records could belong to either one.
 - **Other taxa.** The iNaturalist taxon's scientific name is looked up in the
   [NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/taxonomy). If the name belongs to several taxa
   (*Bacillus* is both a bacterium and a stick insect), the one whose lineage best matches the

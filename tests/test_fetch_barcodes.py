@@ -219,7 +219,9 @@ class GenbankTaxaTests(unittest.TestCase):
             unittest.mock.patch.object(fb, "REQUEST_DELAY", 0),
             unittest.mock.patch.object(
                 fb, "resolve_ncbi_taxid", lambda _n, n, _l: (self.NCBI.get(n), n)),
-            unittest.mock.patch.object(fb, "fetch_species_names", lambda _t: self.SPECIES),
+            unittest.mock.patch.object(
+                fb, "fetch_species", lambda _t: dict.fromkeys(self.SPECIES, [])),
+            unittest.mock.patch.object(fb, "resolve_synonyms", lambda *_: ({}, {})),
             unittest.mock.patch.object(fb, "resolve_species_taxids", lambda _n, _s: species),
         ):
             fb.resolve_genbank_taxa(taxon, fb.InatTaxon(name, [], rank, level), None)
@@ -243,6 +245,88 @@ class GenbankTaxaTests(unittest.TestCase):
 
     def test_species_missing_from_ncbi_is_not_expanded(self):
         self.assertEqual(self.resolve("Amanita nova", "species", 10)[0], [])
+
+
+class FakeNcbi:
+    """Answers every search with the given taxonomy records."""
+
+    def __init__(self, *taxa):
+        self.xml = "<TaxaSet>" + "".join(
+            f"<Taxon><TaxId>{taxid}</TaxId><ScientificName>{name}</ScientificName>"
+            f"<OtherNames>{other}</OtherNames></Taxon>" for taxid, name, other in taxa
+        ) + "</TaxaSet>"
+
+    def search(self, *_args, **_kwargs):
+        return {"idlist": ["1"]}
+
+    def get(self, *_args, **_kwargs):
+        return unittest.mock.Mock(content=self.xml.encode())
+
+
+class SynonymTests(unittest.TestCase):
+    def resolve(self, ncbi, species, group=(), active=()):
+        with unittest.mock.patch.object(fb, "is_active_species", lambda n: n in active):
+            return fb.resolve_synonyms(ncbi, species, set(group) | set(species))
+
+    def test_old_name_listed_by_inaturalist(self):
+        found, merged = self.resolve(
+            FakeNcbi((7, "Amanita punctata", "")), {"Amanita cheelii": ["Amanita punctata"]})
+        self.assertEqual(found, {"Amanita cheelii": {7: "Amanita punctata"}})
+        self.assertEqual(merged, {})
+
+    def test_synonym_listed_by_ncbi(self):
+        found, _ = self.resolve(
+            FakeNcbi((8, "Meganotus everhartii", "<Synonym>Phellinus everhartii</Synonym>")),
+            {"Phellinus everhartii": []})
+        self.assertEqual(found, {"Phellinus everhartii": {8: "Meganotus everhartii"}})
+
+    def test_unpublished_name_at_ncbi(self):
+        other = ("<Name><ClassCDE>unpublished name</ClassCDE>"
+                 "<DispName>Amanita arroasiana</DispName></Name>")
+        found, _ = self.resolve(
+            FakeNcbi((9, "Amanita sp. T81647-1", other)), {"Amanita arroasiana": []})
+        self.assertEqual(found, {"Amanita arroasiana": {9: "Amanita sp. T81647-1"}})
+
+    def test_species_merged_by_ncbi_but_separate_on_inaturalist_is_not_used(self):
+        ncbi = FakeNcbi((5, "Leccinum holopus", "<Synonym>Leccinum nucatum</Synonym>"))
+        for kwargs in ({"active": ["Leccinum holopus"]}, {"group": ["Leccinum holopus"]}):
+            with self.subTest(**kwargs):
+                found, merged = self.resolve(ncbi, {"Leccinum nucatum": []}, **kwargs)
+                self.assertEqual(found, {})
+                self.assertEqual(merged, {"Leccinum nucatum": "Leccinum holopus"})
+
+    def test_partial_and_included_names_do_not_match(self):
+        ncbi = FakeNcbi(
+            (1, "Clitocybe lamoureae", "<Includes>Clitocybe sp. 'IN6'</Includes>"),
+            (2, "Clitocybe x", "<Synonym>Clitocybe sp. 'IN6' var. y</Synonym>"),
+        )
+        self.assertEqual(self.resolve(ncbi, {"Clitocybe sp. 'IN6'": []}), ({}, {}))
+
+    def test_headers_use_the_inaturalist_name_unless_ambiguous(self):
+        self.assertEqual(
+            fb.inat_names({"A x": {1: "B x"}, "A y": {2: "B y"}, "A z": {2: "B y"}}),
+            {"b x": "A x"})
+        record = fb.FastaRecord("AB1.1", "Meganotus everhartii", "USA", "ACGT")
+        taxon = fb.Taxon(1, "Phellinus everhartii", [8],
+                         renames={"meganotus everhartii": "Phellinus everhartii"})
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.redirect_stdout(io.StringIO()),
+            unittest.mock.patch.object(fb, "genbank_records", lambda *_: [record]),
+        ):
+            path = os.path.join(tmp, "out.fasta")
+            fb.fetch_locus([taxon], ITS, path, ["genbank"], None, 100)
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(fh.readline().strip(), ">AB1.1_Phellinus_everhartii_USA")
+
+    def test_inaturalist_synonyms_are_scientific_species_names_only(self):
+        taxon = {"name": "Amanita x", "names": [
+            {"name": "Amanita x", "lexicon": "scientific-names"},
+            {"name": "Amanita y", "lexicon": "scientific-names"},
+            {"name": "Amanita", "lexicon": "scientific-names"},
+            {"name": "Fly Agaric", "lexicon": "english"},
+        ]}
+        self.assertEqual(fb.scientific_synonyms(taxon), ["Amanita y"])
 
 
 if __name__ == "__main__":

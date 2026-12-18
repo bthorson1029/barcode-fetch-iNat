@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Species that NCBI has under a different name are now found through the synonyms listed by
+  iNaturalist and NCBI. Matches are printed, and the FASTA headers use the iNaturalist name. A
+  match is not used when it would mix in a species that iNaturalist keeps separate.
+
 ### Fixed
 
 - Sections, species complexes, and other ranks between species and genus now include GenBank
