@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `LSU` and `SSU` no longer include mitochondrial or plastid rRNA from GenBank, which uses the
+  same product names as the nuclear genes. Unlabelled mitochondrial `LSU` records are recognized
+  by their sequence.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

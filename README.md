@@ -159,6 +159,10 @@ python fetch_barcodes.py --taxon-id 48715 --field-name "DNA Barcode ITS #2" --fi
   internal transcribed spacer…" are kept whole. Regions shorter than a minimum length (100 bp
   for ITS, 200–300 bp for the others) are dropped, so an ITS record with a short LSU tail does
   not end up in the LSU file.
+- **Nuclear rRNA only.** Mitochondrial and plastid genes are often annotated with the same names
+  as the nuclear `LSU` and `SSU`, but they can't be aligned with them. GenBank records labelled
+  as mitochondrial or plastid are skipped for these two loci. For `LSU`, unlabelled ones are
+  also recognized by their sequence.
 - **Skipped records.** Records over 10,000 bp (genomes, contigs) are not downloaded. Records
   marked `UNVERIFIED` by NCBI, which carry only a "similar to…" note instead of a gene
   annotation, are skipped.

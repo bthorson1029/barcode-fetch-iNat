@@ -15,6 +15,7 @@ import fetch_barcodes as fb  # noqa: E402
 
 ITS = fb.LOCI_BY_KEY["its"]
 LSU = fb.LOCI_BY_KEY["lsu"]
+SSU = fb.LOCI_BY_KEY["ssu"]
 TEF1 = fb.LOCI_BY_KEY["tef1"]
 RPB1 = fb.LOCI_BY_KEY["rpb1"]
 RPB2 = fb.LOCI_BY_KEY["rpb2"]
@@ -124,6 +125,36 @@ class ParseGbseqTests(unittest.TestCase):
             "rRNA", [(1, 50)], product="large subunit ribosomal RNA",
         )])
         self.assertIsNone(fb.parse_gbseq(rec, LSU))
+
+
+class OrganellarTests(unittest.TestCase):
+    PRODUCT = "large subunit ribosomal RNA"
+
+    def record(self, seq="acgt" * 100, interval=None, product=PRODUCT, **kwargs):
+        return gbseq(seq, [feature("rRNA", [interval or (1, len(seq))], product=product)], **kwargs)
+
+    def test_labelled_records_are_organellar(self):
+        self.assertTrue(fb.is_organellar(self.record(organelle="mitochondrion"), LSU))
+        self.assertTrue(fb.is_organellar(
+            self.record(definition="Amanita excelsa 25S rRNA gene; mitochondrial"), LSU))
+        self.assertTrue(fb.is_organellar(
+            self.record(product="small subunit ribosomal RNA", organelle="mitochondrion"), SSU))
+
+    def test_unlabelled_records_are_recognized_by_sequence(self):
+        for motif in ("cctaaggtagcaaaataaattggcc", "ctggtgatagctggttttctacgaaa"):
+            seq = "acgt" * 50 + motif + "acgt" * 50
+            with self.subTest(motif=motif):
+                self.assertTrue(fb.is_organellar(self.record(seq), LSU))
+                minus = self.record(fb.reverse_complement(seq), (len(seq), 1))
+                self.assertTrue(fb.is_organellar(minus, LSU))
+
+    def test_nuclear_records_are_kept(self):
+        nuclear = "acgt" * 50 + "ctcttaaggtagccaaatgcctcgtc" + "acgt" * 50
+        self.assertFalse(fb.is_organellar(self.record(nuclear), LSU))
+
+    def test_mitochondrial_loci_are_not_filtered(self):
+        rec = self.record(product="cytochrome c oxidase subunit I", organelle="mitochondrion")
+        self.assertFalse(fb.is_organellar(rec, COI))
 
 
 class InatRefTests(unittest.TestCase):

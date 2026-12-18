@@ -82,6 +82,11 @@ class Locus(NamedTuple):
     genbank_feature:  str | None = None
     genbank_use_note: bool = False
     genbank_min_len:  int = 0
+    # Nuclear rRNA loci share their GenBank names with the mitochondrial and
+    # plastid genes, so records of those are skipped. Many are not labelled as
+    # such: organelle_motif matches sequence found only in the organelle gene.
+    nuclear_only:     bool = False
+    organelle_motif:  str | None = None
 
 
 def _any(*terms: str) -> str:
@@ -106,14 +111,16 @@ LOCI = [
              '"25S ribosomal RNA"[All Fields]', '"26S ribosomal RNA"[All Fields]')
         + " AND rRNA[Feature key]",
         r"large subunit ribosomal rna|\b2[568]s (?:ribosomal rna|rrna)\b|^lsu$",
-        genbank_min_len=300,
+        genbank_min_len=300, nuclear_only=True,
+        # Nuclear LSU has AAGGTAGCCAAAT at the first site and lacks the second.
+        organelle_motif=r"AAGGTAGC[AG]AAAT|GATAGCTGGTT[CT]TC",
     ),
     Locus(
         "SSU", 14900, "DNA Barcode 18S", "Nuclear small subunit rRNA (18S)",
         _any('"small subunit ribosomal RNA"[All Fields]', '"18S ribosomal RNA"[All Fields]')
         + " AND rRNA[Feature key]",
         r"small subunit ribosomal rna|\b18s (?:ribosomal rna|rrna)\b|^ssu$",
-        genbank_min_len=300,
+        genbank_min_len=300, nuclear_only=True,
     ),
     Locus(
         "TEF1", 14901, "DNA Barcode TEF1", "Translation elongation factor 1-alpha",
@@ -767,6 +774,27 @@ def extract_region(gbseq: ET.Element, locus: Locus) -> str | None:
     return region
 
 
+def is_organellar(gbseq: ET.Element, locus: Locus) -> bool:
+    """
+    True if the locus is nuclear but the record holds the mitochondrial or
+    plastid gene of the same name, judged by its labels and its sequence.
+    """
+    if not locus.nuclear_only:
+        return False
+    for feature in gbseq.iter("GBFeature"):
+        if feature.findtext("GBFeature_key") == "source" and _qualifiers(feature).get("organelle"):
+            return True
+    definition = gbseq.findtext("GBSeq_definition") or ""
+    if re.search(r"\b(?:mitochondri(?:al|on)|chloroplast|plastid)\b", definition, re.IGNORECASE):
+        return True
+    # Bacteria and archaea have the organelle-type gene as their own.
+    lineage = gbseq.findtext("GBSeq_taxonomy") or ""
+    if not locus.organelle_motif or lineage.startswith(("Bacteria", "Archaea")):
+        return False
+    region = clean_sequence(extract_region(gbseq, locus) or "")
+    return re.search(locus.organelle_motif, region) is not None
+
+
 def parse_gbseq(gbseq: ET.Element, locus: Locus) -> FastaRecord | None:
     """Turn one GBSeq element into a FASTA record, or None if it lacks the locus."""
     region = extract_region(gbseq, locus)
@@ -812,7 +840,7 @@ def genbank_records(
         print(f"  Downloading only the first {limit} (raise --genbank-max for more).")
     wanted = min(total, limit)
 
-    records, skipped = [], 0
+    records, skipped, organellar = [], 0, 0
     for start in range(0, wanted, NCBI_BATCH):
         count = min(NCBI_BATCH, wanted - start)
         print(f"  Fetching GenBank records {start + 1}-{start + count} ...", end=" ", flush=True)
@@ -822,11 +850,18 @@ def genbank_records(
             retstart=start, retmax=count,
         )
         batch = ET.fromstring(resp.content).findall("GBSeq")
-        kept = [r for r in (parse_gbseq(g, locus) for g in batch) if r]
-        skipped += len(batch) - len(kept)
+        wanted_gene = [g for g in batch if not is_organellar(g, locus)]
+        kept = [r for r in (parse_gbseq(g, locus) for g in wanted_gene) if r]
+        organellar += len(batch) - len(wanted_gene)
+        skipped += len(wanted_gene) - len(kept)
         records.extend(kept)
         print(f"kept {len(kept)} of {len(batch)}.")
 
+    if organellar:
+        print(
+            f"  Skipped {organellar} mitochondrial or plastid GenBank records "
+            f"({locus.label} is the nuclear gene)."
+        )
     if skipped:
         print(
             f"  Skipped {skipped} GenBank records with no {locus.label} feature of at "
